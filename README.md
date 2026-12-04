@@ -120,6 +120,8 @@ ATTACH 'https://connection.keboola.com' AS kbc (
 
 With `READ_ONLY_STORAGE false`, SELECT against storage buckets fails with `Schema "..." does not exist or not authorized`; only writes via INSERT (CSV upload through the Storage API) and explicit per-table snapshots remain available.
 
+**Limited tokens.** Keboola refuses read-only storage access to a token that has no admin rights and no `canManageBuckets` permission (for example a token limited to selected buckets), on stacks where this rule is enabled. ATTACH then fails with an error naming the rule `workspace.readOnlyStorage`. Use an admin token or a token with `canManageBuckets` to query Storage tables, or attach with `READ_ONLY_STORAGE false`. The stale-workspace cleanup of such a token deletes only the workspaces that token created.
+
 ---
 
 ## Supported SQL Operations
