@@ -131,9 +131,15 @@ public:
     //! Snowflake is removing the LEGACY_SERVICE user type the platform would
     //! otherwise default to. Stacks that don't support the parameter get the
     //! legacy request as a fallback.
+    //!
+    //! Connection refuses read-only storage access to a limited token (no
+    //! admin, no canManageBuckets) with the reach rule
+    //! `workspace.readOnlyStorage`; that 403 becomes an IOException naming
+    //! the cause and the way out.
     KeboolaWorkspaceInfo CreateSessionWorkspace(bool read_only_storage_access = true);
 
     //! Delete stale "duckdb-ext-*" workspaces that were orphaned by crashed sessions.
+    //! A limited token deletes only workspaces it created itself.
     //! Best-effort: errors are silently ignored.
     void CleanupStaleWorkspaces();
 
@@ -176,10 +182,17 @@ public:
 private:
     KeboolaHttpClient http_;
 
-    //! Memoized GetDefaultBackend() result — the backend cannot change within
-    //! a client's lifetime, so one token-verify round-trip per client suffices.
-    std::string default_backend_cache_;
-    bool default_backend_cached_ = false;
+    //! Fields of the token-verify response, memoized: they cannot change
+    //! within a client's lifetime, so one round-trip per client suffices.
+    struct TokenInfo {
+        std::string default_backend;
+        std::string token_id;
+        //! No admin and no canManageBuckets: Connection's reach rules bound it.
+        bool is_limited = false;
+    };
+    TokenInfo token_info_cache_;
+    bool token_info_cached_ = false;
+    const TokenInfo &GetTokenInfo();
 
     //! Fill descriptions and typed-table column types from the native
     //! definition, read from table list V2 (one cursor-paged sweep, optionally

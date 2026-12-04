@@ -677,19 +677,28 @@ static std::string GenerateSessionSuffix() {
 // GetDefaultBackend
 // ---------------------------------------------------------------------------
 
-std::string StorageApiClient::GetDefaultBackend() {
-    // The /v2/storage index carries no owner info, so this needs the separate
-    // token-verify endpoint — memoized, as the backend is fixed per project.
-    if (default_backend_cached_) {
-        return default_backend_cache_;
+const StorageApiClient::TokenInfo &StorageApiClient::GetTokenInfo() {
+    // The /v2/storage index carries no owner or token info, so this needs the
+    // separate token-verify endpoint.
+    if (token_info_cached_) {
+        return token_info_cache_;
     }
     std::string body = http_.Get("/v2/storage/tokens/verify");
     auto d = ParseJson(body, "verify-token");
     yyjson_val *root  = yyjson_doc_get_root(d.doc);
     yyjson_val *owner = root ? yyjson_obj_get(root, "owner") : nullptr;
-    default_backend_cache_ = JsonStrOr(owner, "defaultBackend");
-    default_backend_cached_ = true;
-    return default_backend_cache_;
+    yyjson_val *admin = root ? yyjson_obj_get(root, "admin") : nullptr;
+    TokenInfo info;
+    info.default_backend = JsonStrOr(owner, "defaultBackend");
+    info.token_id        = JsonIdOr(root, "id");
+    info.is_limited      = (!admin || yyjson_is_null(admin)) && !JsonBoolOr(root, "canManageBuckets");
+    token_info_cache_  = std::move(info);
+    token_info_cached_ = true;
+    return token_info_cache_;
+}
+
+std::string StorageApiClient::GetDefaultBackend() {
+    return GetTokenInfo().default_backend;
 }
 
 // ---------------------------------------------------------------------------
@@ -810,6 +819,34 @@ static std::string GenerateThrowawayRsaPublicKeyPem() {
 #endif
 #endif // KEBOOLA_CAN_GENERATE_RSA_KEYPAIR
 
+//! Connection's 403 for read-only storage access requested by a limited token
+//! (DMD-3171): `code` and `params.rule` are its stable contract.
+static bool IsReadOnlyStorageRefusal(const KeboolaHttpError &e) {
+    if (e.status() != 403 || e.body().empty()) {
+        return false;
+    }
+    yyjson_read_err err;
+    yyjson_doc *raw = yyjson_read_opts(const_cast<char *>(e.body().c_str()), e.body().size(),
+                                       YYJSON_READ_NOFLAG, nullptr, &err);
+    if (!raw) {
+        return false;
+    }
+    YyjsonDoc d(raw);
+    yyjson_val *root   = yyjson_doc_get_root(d.doc);
+    yyjson_val *params = root ? yyjson_obj_get(root, "params") : nullptr;
+    return JsonStrOr(root, "code") == "storage.tokens.customRoleReachRefused" &&
+           JsonStrOr(params, "rule") == "workspace.readOnlyStorage";
+}
+
+[[noreturn]] static void ThrowReadOnlyStorageRefused() {
+    throw IOException(
+        "Failed to create Keboola workspace: this Storage API token may not create a workspace with "
+        "read-only Storage access (Connection reach rule \"workspace.readOnlyStorage\"), because it has "
+        "no admin rights and no \"canManageBuckets\" permission. Use an admin token or a token with "
+        "\"canManageBuckets\" to query Storage tables, or ATTACH with READ_ONLY_STORAGE false, which "
+        "keeps writes but cannot SELECT from Storage tables.");
+}
+
 KeboolaWorkspaceInfo StorageApiClient::CreateSessionWorkspace(bool read_only_storage_access) {
     // Best-effort: clean up orphaned workspaces from crashed sessions
     CleanupStaleWorkspaces();
@@ -856,6 +893,9 @@ KeboolaWorkspaceInfo StorageApiClient::CreateSessionWorkspace(bool read_only_sto
                 create_resp = http_.Post("/v2/storage/workspaces", keypair_body, "application/json");
                 created = true;
             } catch (const KeboolaHttpError &e) {
+                if (IsReadOnlyStorageRefusal(e)) {
+                    ThrowReadOnlyStorageRefused();
+                }
                 // A 400 means the stack rejected the request body — typically
                 // an older stack that doesn't know loginType/publicKey. The
                 // server created nothing, so retrying with the legacy body is
@@ -877,6 +917,10 @@ KeboolaWorkspaceInfo StorageApiClient::CreateSessionWorkspace(bool read_only_sto
         try {
             create_resp = http_.Post("/v2/storage/workspaces", legacy_body, "application/json");
         } catch (const std::exception &e) {
+            auto *http_error = dynamic_cast<const KeboolaHttpError *>(&e);
+            if (http_error && IsReadOnlyStorageRefusal(*http_error)) {
+                ThrowReadOnlyStorageRefused();
+            }
             std::string msg(e.what());
             if (msg.find("LEGACY_SERVICE") != std::string::npos) {
                 throw IOException(
@@ -982,6 +1026,21 @@ static std::time_t ParseIso8601(const std::string &ts) {
 static constexpr int64_t STALE_THRESHOLD_SECONDS = 3600; // 1 hour
 
 void StorageApiClient::CleanupStaleWorkspaces() {
+    // A limited token must not manage workspaces of other tokens (Connection
+    // reach rules workspace.read / workspace.manageForeign).
+    std::string own_token_id;
+    try {
+        const auto &token = GetTokenInfo();
+        if (token.is_limited) {
+            if (token.token_id.empty()) {
+                return;
+            }
+            own_token_id = token.token_id;
+        }
+    } catch (...) {
+        return; // best-effort
+    }
+
     std::string body;
     try {
         body = http_.Get("/v2/storage/workspaces");
@@ -1014,6 +1073,11 @@ void StorageApiClient::CleanupStaleWorkspaces() {
 
         std::string ws_id = JsonIdOr(ws, "id");
         if (ws_id.empty()) continue;
+
+        if (!own_token_id.empty() &&
+            JsonIdOr(yyjson_obj_get(ws, "creatorToken"), "id") != own_token_id) {
+            continue;
+        }
 
         if (is_legacy) {
             // Legacy workspaces are always stale — they can't belong to a
