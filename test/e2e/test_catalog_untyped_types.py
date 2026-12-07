@@ -36,7 +36,7 @@ def untyped_table(storage_api, test_bucket, test_prefix):
     table_id = f"{test_bucket}.{table_name}"
     for column, basetype in (("amount", "INTEGER"), ("flag", "BOOLEAN")):
         storage_api.post(
-            f"/tables/{table_id}/columns/{column}/metadata",
+            f"/columns/{table_id}.{column}/metadata",
             data={
                 "provider": "user",
                 "metadata[0][key]": "KBC.datatype.basetype",
