@@ -23,16 +23,16 @@ REFRESH_THROTTLE_WAIT_SECONDS = 2.5
 @pytest.fixture
 def untyped_table(storage_api, test_bucket, test_prefix):
     table_name = f"{test_prefix}untyped"
-    csv = b'"id","amount","flag"\n"1","10","true"\n'
+    csv = '"id","amount","flag"\n"1","10","true"\n'
     r = storage_api.session.post(
-        f"{storage_api.base_url}/v2/storage/buckets/{test_bucket}/tables-async",
-        data={"name": table_name},
-        files={"data": ("data.csv", csv, "text/csv")},
+        f"{storage_api.base_url}/v2/storage/buckets/{test_bucket}/tables",
+        data={"name": table_name, "dataString": csv},
         timeout=60,
     )
-    r.raise_for_status()
-    job = r.json()
-    storage_api.wait_for_job(str(job["id"]))
+    assert r.ok, f"untyped table creation failed: {r.status_code} {r.text[:500]}"
+    created = r.json()
+    if isinstance(created, dict) and "status" in created and "id" in created:
+        storage_api.wait_for_job(str(created["id"]))
     table_id = f"{test_bucket}.{table_name}"
     for column, basetype in (("amount", "INTEGER"), ("flag", "BOOLEAN")):
         storage_api.post(
