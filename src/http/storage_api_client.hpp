@@ -113,6 +113,9 @@ public:
     //! descriptions and the column types the native definition carries.  Reads
     //! only the cursor-paged table list V2; a table without native column types
     //! comes back with `types_pending` set (see ResolveColumnTypes).
+    //! A failing table list is an error (IOException), not an empty catalog:
+    //! attaching a project whose tables cannot be read must not look like a
+    //! project without tables.
     std::vector<KeboolaBucketInfo> ListBuckets();
 
     //! Fetch all tables of a single bucket from table list V2.

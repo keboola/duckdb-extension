@@ -456,6 +456,26 @@ def test_concurrent_lookups_resolve_a_table_once(offline_kbc, fake_storage_api):
     assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.raced") == 1
 
 
+def test_attach_fails_when_the_table_list_fails(duckdb_con):
+    class NoTableList(FakeStorageApi):
+        def _table_list(self, query):
+            self._send(403, {"error": "no access to the table list"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), NoTableList)
+    server.requests = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        with pytest.raises(Exception, match="table list V2|authentication"):
+            duckdb_con.execute(
+                f"ATTACH '' AS kbc_no_list (TYPE keboola, TOKEN 'offline-token', URL 'http://{host}:{port}')"
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_partial_definition_types_the_missing_columns_from_the_detail(offline_kbc):
     columns = _describe(offline_kbc, "partial")
     assert columns["a"] == "BIGINT"
