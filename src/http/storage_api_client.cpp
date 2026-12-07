@@ -550,8 +550,9 @@ std::vector<KeboolaTableInfo> StorageApiClient::ListTablesV2(const std::string &
 void StorageApiClient::ResolveColumnTypes(KeboolaTableInfo &table) {
     std::string body;
     try {
-        body = http_.Get("/v2/storage/tables/" + table.id +
-                         "?include=columns,columnMetadata,sourceColumnMetadata");
+        // The detail takes no query parameters; it always carries the column
+        // metadata and, for an alias, sourceTable.columnMetadata.
+        body = http_.Get("/v2/storage/tables/" + table.id);
     } catch (const std::exception &e) {
         throw IOException("Keboola connection failed (table detail '%s'): %s", table.id, std::string(e.what()));
     }

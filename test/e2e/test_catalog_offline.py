@@ -404,6 +404,8 @@ def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_a
     assert bucket_pages, "Expected the refresh to read table list V2 filtered to the bucket"
     for url, _ in _get_requests(fake_storage_api):
         assert "columnMetadata" not in url.query or url.path.startswith(DETAIL_PREFIX), url.geturl()
+    # The detail endpoint takes no query parameters.
+    assert all(not url.query for url, _ in _get_requests(fake_storage_api) if url.path.startswith(DETAIL_PREFIX))
     # Each table's detail is read at most once, however often it is looked up.
     ok_details = [path for path in _detail_requests(fake_storage_api) if not path.endswith(".broken")]
     assert len(ok_details) == len(set(ok_details))
