@@ -354,14 +354,13 @@ static void ApplyStorageTypeRows(KeboolaColumnInfo &col, yyjson_val *col_meta_ar
 }
 
 // ---------------------------------------------------------------------------
-// ParseTableJsonElement — shared by ListBuckets and FetchBucketTables
+// ParseTableJsonElement — table detail (ResolveColumnTypes)
 // ---------------------------------------------------------------------------
 
-//! Structure, primary key, column names and column types. An untyped table
-//! reads the KBC.datatype.* rows of any provider; a typed table reads the
-//! `storage` rows (of its root source table for an alias that syncs its
-//! columns), which the native definition overlays when table list V2 has one
-//! (ApplyNativeDefinitions). Descriptions come from table list V2 only.
+//! Structure, primary key, column names and column types of a table detail. An
+//! untyped table reads the KBC.datatype.* rows of any provider; a typed table
+//! reads the `storage` rows (of its root source table for an alias that syncs
+//! its columns). Descriptions come from table list V2 only.
 static KeboolaTableInfo ParseTableJsonElement(yyjson_val *table_json) {
     KeboolaTableInfo table;
     table.id       = JsonStrOr(table_json, "id");
@@ -455,22 +454,67 @@ static KeboolaTableInfo ParseTableJsonElement(yyjson_val *table_json) {
 }
 
 // ---------------------------------------------------------------------------
-// ApplyNativeDefinitions
+// Table list V2
 // ---------------------------------------------------------------------------
 
-void StorageApiClient::ApplyNativeDefinitions(std::vector<KeboolaTableInfo *> &tables,
-                                              const std::string &bucket_id) {
-    // Table list V2 pages carry the native table `description` and the
-    // `definition`. The definition is null for a typed table (and its aliases)
-    // whose column types are not all native yet; such a table keeps the types
-    // ParseTableJsonElement read from the `storage` rows.
-    struct ListedTable {
-        std::string description;
-        bool has_definition = false;
-        NativeDefinition definition;
-    };
-    std::unordered_map<std::string, ListedTable> listed;
-    std::string path = "/v2/storage/branch/default/table-list?include=definition";
+//! Items per table list V2 page; the endpoint caps `page[limit]` at 200.
+static constexpr int TABLE_LIST_V2_PAGE_LIMIT = 200;
+
+//! Build a table from one table list V2 item. The item carries the structure
+//! (`columns`, `primaryKey`) and, through `definition`, descriptions and the
+//! native column types. Types stay provisional (VARCHAR, `types_pending`) for
+//! an untyped table, whose definition has no types, and for a typed table
+//! whose definition is null because not all its column types are native yet.
+static KeboolaTableInfo ParseTableListV2Item(yyjson_val *item) {
+    KeboolaTableInfo table;
+    table.id        = JsonStrOr(item, "id");
+    table.name      = JsonStrOr(item, "name");
+    table.bucket_id = JsonStrOr(item, "bucketId");
+    table.is_typed  = JsonBoolOr(item, "isTyped");
+    if (table.bucket_id.empty()) {
+        auto last_dot = table.id.rfind('.');
+        table.bucket_id = (last_dot != std::string::npos) ? table.id.substr(0, last_dot) : table.id;
+    }
+
+    yyjson_val *pk = yyjson_obj_get(item, "primaryKey");
+    if (pk && yyjson_is_arr(pk)) {
+        size_t pi, pm;
+        yyjson_val *pv;
+        yyjson_arr_foreach(pk, pi, pm, pv) {
+            if (yyjson_is_str(pv)) {
+                table.primary_key.push_back(yyjson_get_str(pv));
+            }
+        }
+    }
+
+    yyjson_val *columns = yyjson_obj_get(item, "columns");
+    if (columns && yyjson_is_arr(columns)) {
+        size_t ci, cm;
+        yyjson_val *name;
+        yyjson_arr_foreach(columns, ci, cm, name) {
+            if (!yyjson_is_str(name)) continue;
+            KeboolaColumnInfo col;
+            col.name        = yyjson_get_str(name);
+            col.duckdb_type = MapKeboolaTypeToDuckDB("", "", 0, 0);
+            table.columns.push_back(std::move(col));
+        }
+    }
+
+    yyjson_val *definition = yyjson_obj_get(item, "definition");
+    if (definition && yyjson_is_obj(definition)) {
+        ApplyNativeDefinition(table, ParseNativeDefinition(definition));
+        table.types_pending = !table.is_typed;
+    } else {
+        table.description   = JsonStrOr(item, "description");
+        table.types_pending = true;
+    }
+    return table;
+}
+
+std::vector<KeboolaTableInfo> StorageApiClient::ListTablesV2(const std::string &bucket_id) {
+    std::vector<KeboolaTableInfo> result;
+    std::string path = "/v2/storage/branch/default/table-list?include=columns,definition&page%5Blimit%5D=" +
+                       std::to_string(TABLE_LIST_V2_PAGE_LIMIT);
     if (!bucket_id.empty()) {
         path += "&filter%5BbucketId%5D=" + bucket_id;
     }
@@ -490,33 +534,48 @@ void StorageApiClient::ApplyNativeDefinitions(std::vector<KeboolaTableInfo *> &t
         size_t idx, max;
         yyjson_val *item;
         yyjson_arr_foreach(data, idx, max, item) {
-            ListedTable entry;
-            entry.description = JsonStrOr(item, "description");
-            yyjson_val *definition = yyjson_obj_get(item, "definition");
-            if (definition && yyjson_is_obj(definition)) {
-                entry.has_definition = true;
-                entry.definition     = ParseNativeDefinition(definition);
-            }
-            listed[JsonStrOr(item, "id")] = std::move(entry);
+            result.push_back(ParseTableListV2Item(item));
         }
         yyjson_val *links = yyjson_obj_get(root, "links");
         yyjson_val *next  = links ? yyjson_obj_get(links, "next") : nullptr;
         path = (next && yyjson_is_str(next)) ? PathFromAbsoluteUrl(yyjson_get_str(next)) : "";
     }
+    return result;
+}
 
-    // A table missing from the list (created or dropped between the two list
-    // requests) keeps its list-derived shape without descriptions.
-    for (auto *table : tables) {
-        auto it = listed.find(table->id);
-        if (it == listed.end()) {
+// ---------------------------------------------------------------------------
+// ResolveColumnTypes — types of one table from its detail
+// ---------------------------------------------------------------------------
+
+void StorageApiClient::ResolveColumnTypes(KeboolaTableInfo &table) {
+    std::string body;
+    try {
+        body = http_.Get("/v2/storage/tables/" + table.id +
+                         "?include=columns,columnMetadata,sourceColumnMetadata");
+    } catch (const std::exception &e) {
+        throw IOException("Keboola connection failed (table detail '%s'): %s", table.id, std::string(e.what()));
+    }
+    auto doc = ParseJson(body, "table-detail");
+    yyjson_val *root = yyjson_doc_get_root(doc.doc);
+    if (!root || !yyjson_is_obj(root)) {
+        throw IOException("Keboola: unexpected response for table detail '%s'", table.id);
+    }
+
+    KeboolaTableInfo detail = ParseTableJsonElement(root);
+    std::unordered_map<std::string, const KeboolaColumnInfo *> by_name;
+    for (const auto &col : detail.columns) {
+        by_name[col.name] = &col;
+    }
+    for (auto &col : table.columns) {
+        auto it = by_name.find(col.name);
+        if (it == by_name.end()) {
             continue;
         }
-        if (it->second.has_definition) {
-            ApplyNativeDefinition(*table, it->second.definition);
-        } else {
-            table->description = it->second.description;
-        }
+        col.keboola_type = it->second->keboola_type;
+        col.duckdb_type  = it->second->duckdb_type;
+        col.nullable     = it->second->nullable;
     }
+    table.types_pending = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -574,29 +633,12 @@ std::vector<KeboolaBucketInfo> StorageApiClient::ListBuckets() {
         result.push_back(std::move(bucket));
     }
 
-    // Fetch ALL tables in ONE call (avoids N+1 per-bucket requests which is too slow
-    // for projects with many buckets, e.g. 500+ buckets → 500+ HTTP round trips).
-    std::string tables_body;
-    try {
-        tables_body = http_.Get("/v2/storage/tables?include=columns,columnMetadata,sourceColumnMetadata");
-    } catch (const std::exception &e) {
-        // Non-fatal: return buckets without table metadata
-        return result;
-    }
-
-    auto td = ParseJson(tables_body, "list-all-tables");
-    yyjson_val *tables_root = yyjson_doc_get_root(td.doc);
-    if (!yyjson_is_arr(tables_root)) {
-        return result;
-    }
-
+    // Table list V2 pages through the whole project in a few requests (no
+    // per-bucket N+1) and carries no column metadata.
     // Associate tables with their buckets and propagate the bucket's
     // Snowflake-side metadata onto each table so SQL generators don't need
     // to look up the parent bucket.
-    size_t tidx, tmax;
-    yyjson_val *table_json;
-    yyjson_arr_foreach(tables_root, tidx, tmax, table_json) {
-        KeboolaTableInfo table = ParseTableJsonElement(table_json);
+    for (auto &table : ListTablesV2("")) {
         auto it = bucket_idx.find(table.bucket_id);
         if (it != bucket_idx.end()) {
             const auto &bucket = result[it->second];
@@ -607,14 +649,6 @@ std::vector<KeboolaBucketInfo> StorageApiClient::ListBuckets() {
         }
     }
 
-    std::vector<KeboolaTableInfo *> all_tables;
-    for (auto &bucket : result) {
-        for (auto &table : bucket.tables) {
-            all_tables.push_back(&table);
-        }
-    }
-    ApplyNativeDefinitions(all_tables, "");
-
     return result;
 }
 
@@ -623,34 +657,7 @@ std::vector<KeboolaBucketInfo> StorageApiClient::ListBuckets() {
 // ---------------------------------------------------------------------------
 
 std::vector<KeboolaTableInfo> StorageApiClient::FetchBucketTables(const std::string &bucket_id) {
-    std::string tables_body;
-    try {
-        tables_body = http_.Get("/v2/storage/buckets/" + bucket_id +
-                                "/tables?include=columns,columnMetadata,sourceColumnMetadata");
-    } catch (const std::exception &e) {
-        throw IOException("Keboola connection failed (fetch bucket tables '%s'): %s",
-                          bucket_id, std::string(e.what()));
-    }
-
-    auto td = ParseJson(tables_body, "fetch-bucket-tables");
-    yyjson_val *tables_root = yyjson_doc_get_root(td.doc);
-    if (!yyjson_is_arr(tables_root)) {
-        return {};
-    }
-
-    std::vector<KeboolaTableInfo> result;
-    size_t tidx, tmax;
-    yyjson_val *table_json;
-    yyjson_arr_foreach(tables_root, tidx, tmax, table_json) {
-        result.push_back(ParseTableJsonElement(table_json));
-    }
-
-    std::vector<KeboolaTableInfo *> pointers;
-    for (auto &table : result) {
-        pointers.push_back(&table);
-    }
-    ApplyNativeDefinitions(pointers, bucket_id);
-    return result;
+    return ListTablesV2(bucket_id);
 }
 
 // ---------------------------------------------------------------------------

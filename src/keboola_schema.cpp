@@ -4,6 +4,7 @@
 #include "http/query_service_client.hpp"
 #include "util/sql_generator.hpp"
 
+#include <algorithm>
 #include <future>
 #include <vector>
 
@@ -221,7 +222,7 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::LookupEntry(
     const auto &name = StringUtil::Lower(lookup_info.GetEntryName());
     auto it = tables_.find(name);
     if (it != tables_.end()) {
-        return it->second.get();
+        return &ResolveTableTypes(name, *it->second);
     }
 
     // Table not found — refresh from the Storage API once and retry.
@@ -232,7 +233,36 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::LookupEntry(
     if (it == tables_.end()) {
         return nullptr;
     }
-    return it->second.get();
+    return &ResolveTableTypes(name, *it->second);
+}
+
+// ---------------------------------------------------------------------------
+// ResolveTableTypes — lazy column types of one table
+// ---------------------------------------------------------------------------
+
+//! Table list V2 gives no types for untyped tables and typed tables with a null
+//! definition; they are read from the table detail the first time a table is
+//! looked up by name. Catalog scans (information_schema, duckdb_tables) list
+//! such a table with provisional VARCHAR columns until then, so listing a
+//! project never costs a request per table.
+KeboolaTableEntry &KeboolaSchemaEntry::ResolveTableTypes(const std::string &lower_name,
+                                                        KeboolaTableEntry &entry) {
+    if (!entry.GetKeboolaTableInfo().types_pending) {
+        return entry;
+    }
+    auto raw = std::find_if(bucket_.tables.begin(), bucket_.tables.end(),
+                            [&](const KeboolaTableInfo &t) { return StringUtil::Lower(t.name) == lower_name; });
+    if (raw == bucket_.tables.end()) {
+        return entry;
+    }
+    KeboolaTableInfo resolved = *raw;
+    connection_->storage_client->ResolveColumnTypes(resolved);
+    *raw = resolved;
+
+    auto &slot = tables_[lower_name];
+    retired_entries_.push_back(std::move(slot));
+    slot = MakeTableEntry(ParentCatalog(), resolved);
+    return *slot;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,20 +1,23 @@
 """
 Offline catalog tests against a local fake Storage API.
 
-The fake serves the endpoints ATTACH reads (index, branches, workspaces, the
-legacy table list and table list V2) from canned JSON, so these tests need no
-credentials. They cover how the catalog builds column types and descriptions:
+The fake serves the endpoints ATTACH reads (index, branches, workspaces, table
+list V2 and the single-table detail) from canned JSON, so these tests need no
+credentials. They cover how the catalog is built:
 
-- table and column descriptions from the native definition surface as DuckDB
-  comments (duckdb_tables().comment, information_schema.columns.column_comment);
-- a typed table whose definition table list V2 leaves null takes its column
-  types from the `storage` KBC.datatype.* rows of the legacy table list (the
-  root source table's rows for an alias), without a per-table detail request;
-- such a table never fails ATTACH, also when it has no type rows at all.
+- the catalog is listed through table list V2 only: no request on a listing
+  asks for `columnMetadata`, the legacy table listings are never called, and a
+  4,500-table bucket is read in cursor pages of at most 200 tables;
+- table and column descriptions and the typed columns of a native definition
+  surface at ATTACH, as DuckDB comments and column types;
+- an untyped table and a typed table with a null definition get their column
+  types from the single-table detail the first time the table is looked up,
+  once per table.
 """
 
 import copy
 import json
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,14 +28,20 @@ import pytest
 pytestmark = pytest.mark.offline
 
 BUCKET_ID = "in.c-crm"
+BIG_BUCKET_ID = "in.c-big"
+BIG_BUCKET_TABLES = 4500
+PAGE_LIMIT = 200
 ATTACH_NAME = "kbc_offline"
+V2_LIST_PATH = "/v2/storage/branch/default/table-list"
+DETAIL_PREFIX = "/v2/storage/tables/"
 
 
 def _row(key, value, provider="storage"):
     return {"id": "1", "key": key, "value": value, "provider": provider, "timestamp": "2026-11-01T00:00:00+0000"}
 
 
-def _legacy_table(name, columns, column_metadata, is_typed=True, source_column_metadata=None):
+def _detail(name, columns, column_metadata, is_typed=True, source_column_metadata=None):
+    """Single-table detail response (legacy shape)."""
     table = {
         "id": f"{BUCKET_ID}.{name}",
         "name": name,
@@ -46,28 +55,24 @@ def _legacy_table(name, columns, column_metadata, is_typed=True, source_column_m
     return table
 
 
-def _v2_item(name, description, definition):
+def _v2_item(name, columns, description, definition, is_typed=True, bucket_id=BUCKET_ID):
     return {
-        "id": f"{BUCKET_ID}.{name}",
-        "bucketId": BUCKET_ID,
+        "id": f"{bucket_id}.{name}",
+        "bucketId": bucket_id,
         "name": name,
+        "isTyped": is_typed,
+        "primaryKey": [],
+        "columns": columns,
         "description": description,
         "definition": definition,
     }
 
 
-# Typed table with a native definition. Its stale `storage` rows say VARCHAR;
-# the definition wins.
-NATIVE_TYPED = _legacy_table(
-    "native_typed",
-    ["id", "name"],
-    {
-        "id": [_row("KBC.datatype.type", "VARCHAR"), _row("KBC.description", "stale metadata text")],
-        "name": [_row("KBC.datatype.type", "VARCHAR")],
-    },
-)
+# Typed table with a native definition: the types are final at ATTACH and no
+# detail is read.
 NATIVE_TYPED_V2 = _v2_item(
     "native_typed",
+    ["id", "name"],
     "Native table description",
     {
         "description": "Native table description",
@@ -80,10 +85,11 @@ NATIVE_TYPED_V2 = _v2_item(
     },
 )
 
-# Typed table whose column types are not all native: table list V2 leaves the
-# definition null. Types come from the `storage` rows; rows of other providers
-# and KBC.description rows are not read.
-KV_TYPED = _legacy_table(
+# Typed table whose column types are not all native: the V2 definition is null.
+# Types come from the `storage` rows of the detail; rows of other providers and
+# KBC.description rows are not read.
+KV_TYPED_V2 = _v2_item("kv_typed", ["amount", "created", "note"], "KV table description", None)
+KV_TYPED_DETAIL = _detail(
     "kv_typed",
     ["amount", "created", "note"],
     {
@@ -97,55 +103,76 @@ KV_TYPED = _legacy_table(
         "note": [_row("KBC.datatype.type", "BIGINT", provider="keboola.ex-db-snowflake")],
     },
 )
-KV_TYPED_V2 = _v2_item("kv_typed", "KV table description", None)
 
 # Typed table with a null definition and no type rows at all.
-BARE_TYPED = _legacy_table("bare_typed", ["a", "b"], {})
-BARE_TYPED_V2 = _v2_item("bare_typed", "", None)
+BARE_TYPED_V2 = _v2_item("bare_typed", ["a", "b"], "", None)
+BARE_TYPED_DETAIL = _detail("bare_typed", ["a", "b"], {})
 
 # Alias of a null-definition typed table: its own column metadata is empty,
 # the root's `storage` rows type it.
-ALIAS_TYPED = _legacy_table(
+ALIAS_TYPED_V2 = _v2_item("alias_typed", ["qty"], "", None)
+ALIAS_TYPED_DETAIL = _detail(
     "alias_typed",
     ["qty"],
     {},
     source_column_metadata={"qty": [_row("KBC.datatype.type", "INTEGER")]},
 )
-ALIAS_TYPED_V2 = _v2_item("alias_typed", "", None)
 
 # Untyped table: types from KBC.datatype.* rows of any provider, the column
 # description from the native definition.
-UNTYPED = _legacy_table(
-    "untyped",
-    ["flag"],
-    {"flag": [_row("KBC.datatype.basetype", "BOOLEAN", provider="keboola.ex-db-snowflake")]},
-    is_typed=False,
-)
 UNTYPED_V2 = _v2_item(
     "untyped",
+    ["flag"],
     "",
     {
         "description": "",
         "primaryKeysNames": [],
         "columns": [{"name": "flag", "definition": {"description": "Untyped flag description"}}],
     },
+    is_typed=False,
+)
+UNTYPED_DETAIL = _detail(
+    "untyped",
+    ["flag"],
+    {"flag": [_row("KBC.datatype.basetype", "BOOLEAN", provider="keboola.ex-db-snowflake")]},
+    is_typed=False,
 )
 
-# Alias created after ATTACH: only the per-bucket refresh (FetchBucketTables)
-# sees it.
-LATE_ALIAS = _legacy_table(
+# Untyped table whose detail the fake does not serve.
+BROKEN_V2 = _v2_item("broken", ["x"], "", None, is_typed=False)
+
+# Alias created after ATTACH: only the per-bucket refresh sees it.
+LATE_ALIAS_V2 = _v2_item("late_alias", ["total"], "Late alias description", None)
+LATE_ALIAS_DETAIL = _detail(
     "late_alias",
     ["total"],
     {},
     source_column_metadata={"total": [_row("KBC.datatype.type", "NUMBER"), _row("KBC.datatype.length", "10,3")]},
 )
-LATE_ALIAS_V2 = _v2_item("late_alias", "Late alias description", None)
 
-LEGACY_TABLES = [NATIVE_TYPED, KV_TYPED, BARE_TYPED, ALIAS_TYPED, UNTYPED]
-# Two V2 pages, linked through an absolute `links.next` with a JSON:API cursor.
-V2_PAGES = [
-    [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2],
-    [ALIAS_TYPED_V2, UNTYPED_V2],
+CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2]
+DETAILS = {
+    detail["id"]: detail
+    for detail in [KV_TYPED_DETAIL, BARE_TYPED_DETAIL, ALIAS_TYPED_DETAIL, UNTYPED_DETAIL, LATE_ALIAS_DETAIL]
+}
+
+# A customer-sized bucket: typed tables with a native definition.
+BIG_V2 = [
+    _v2_item(
+        f"t{index:04d}",
+        ["id"],
+        "",
+        {"description": "", "primaryKeysNames": [],
+         "columns": [{"name": "id", "basetype": "STRING", "definition": {"type": "VARCHAR", "nullable": True}}]},
+        bucket_id=BIG_BUCKET_ID,
+    )
+    for index in range(BIG_BUCKET_TABLES)
+]
+
+BUCKETS = [
+    {"id": bucket_id, "name": bucket_id.split(".", 1)[1], "stage": "in", "description": "",
+     "isLinkedBucket": False, "backendPath": ["DB", bucket_id]}
+    for bucket_id in (BUCKET_ID, BIG_BUCKET_ID)
 ]
 
 
@@ -167,17 +194,23 @@ class FakeStorageApi(BaseHTTPRequestHandler):
         host, port = self.server.server_address[:2]
         return f"http://{host}:{port}"
 
-    @staticmethod
-    def _legacy_list(tables, query):
-        # Mimics alias roots in another project (as for a linked bucket): the
-        # server emits their column metadata only for sourceColumnMetadata.
-        includes = ",".join(query.get("include", [])).split(",")
-        result = copy.deepcopy(tables)
-        if "sourceColumnMetadata" not in includes:
-            for table in result:
-                if "sourceTable" in table:
-                    table["sourceTable"]["columnMetadata"] = []
-        return result
+    def _table_list(self, query):
+        bucket_filter = query.get("filter[bucketId]", [None])[0]
+        items = []
+        if bucket_filter in (None, BUCKET_ID):
+            items += CRM_V2 + [LATE_ALIAS_V2]
+        if bucket_filter in (None, BIG_BUCKET_ID):
+            items += BIG_V2
+        limit = min(int(query.get("page[limit]", ["100"])[0]), PAGE_LIMIT)
+        offset = int(query.get("page[after]", ["0"])[0])
+        page = items[offset:offset + limit]
+        next_link = None
+        if offset + limit < len(items):
+            next_query = ["include=columns,definition", f"page[limit]={limit}", f"page[after]={offset + limit}"]
+            if bucket_filter:
+                next_query.append(f"filter[bucketId]={bucket_filter}")
+            next_link = f"{self._base_url()}{V2_LIST_PATH}?" + "&".join(next_query)
+        self._send(200, {"data": copy.deepcopy(page), "meta": {"limit": limit}, "links": {"next": next_link}})
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler naming
         self.server.requests.append(("GET", self.path))
@@ -194,25 +227,13 @@ class FakeStorageApi(BaseHTTPRequestHandler):
         elif path == "/v2/storage/workspaces":
             self._send(200, [])
         elif path == "/v2/storage/buckets":
-            self._send(200, [{"id": BUCKET_ID, "name": "c-crm", "stage": "in", "description": "",
-                              "isLinkedBucket": False, "backendPath": ["DB", BUCKET_ID]}])
-        elif path in ("/v2/storage/tables", f"/v2/storage/buckets/{BUCKET_ID}/tables"):
-            tables = LEGACY_TABLES if path == "/v2/storage/tables" else LEGACY_TABLES + [LATE_ALIAS]
-            self._send(200, self._legacy_list(tables, query))
-        elif path == "/v2/storage/branch/default/table-list" and "filter[bucketId]" in query:
-            items = [item for page in V2_PAGES for item in page] + [LATE_ALIAS_V2]
-            self._send(200, {"data": items, "links": {"next": None}})
-        elif path == "/v2/storage/branch/default/table-list":
-            page = int(query.get("page[after]", ["0"])[0])
-            links = {"next": None}
-            if page + 1 < len(V2_PAGES):
-                links["next"] = f"{self._base_url()}/v2/storage/branch/default/table-list?include=definition&page[after]={page + 1}"
-            self._send(200, {"data": V2_PAGES[page], "links": links})
-        elif path.startswith("/v2/storage/tables/"):
-            # The catalog must not need the table detail; answer it with a
-            # server error so a request to it fails ATTACH.
-            self._send(500, {"error": "table detail is not served by the offline fake"})
+            self._send(200, BUCKETS)
+        elif path == V2_LIST_PATH:
+            self._table_list(query)
+        elif path.startswith(DETAIL_PREFIX) and path[len(DETAIL_PREFIX):] in DETAILS:
+            self._send(200, copy.deepcopy(DETAILS[path[len(DETAIL_PREFIX):]]))
         else:
+            # Includes the legacy table listings, which the catalog must not read.
             self._send(404, {"error": f"not served: {path}"})
 
     def do_POST(self):  # noqa: N802
@@ -259,6 +280,14 @@ def offline_kbc(duckdb_con, fake_storage_api):
             pass  # already detached or connection closed
 
 
+def _get_requests(server):
+    return [(urlsplit(path), parse_qs(unquote(urlsplit(path).query))) for method, path in server.requests if method == "GET"]
+
+
+def _detail_requests(server):
+    return [url.path for url, _ in _get_requests(server) if url.path.startswith(DETAIL_PREFIX)]
+
+
 def _columns(con, table_name):
     rows = con.execute(
         """
@@ -271,6 +300,12 @@ def _columns(con, table_name):
     return {name: (data_type, comment) for name, data_type, comment in rows}
 
 
+def _describe(con, table_name):
+    """Column name -> type through a table lookup, which resolves pending types."""
+    rows = con.execute(f'DESCRIBE {ATTACH_NAME}."{BUCKET_ID}"."{table_name}"').fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
 def _table_comment(con, table_name):
     rows = con.execute(
         "SELECT comment FROM duckdb_tables() WHERE database_name = ? AND schema_name = ? AND table_name = ?",
@@ -280,6 +315,32 @@ def _table_comment(con, table_name):
     return rows[0][0]
 
 
+# The first two tests assert on the requests ATTACH made, before any table was
+# looked up, so they stay at the top of the file.
+
+
+def test_attach_lists_through_table_list_v2_only(offline_kbc, fake_storage_api):
+    for url, _ in _get_requests(fake_storage_api):
+        assert "columnMetadata" not in url.query, f"Request asks for column metadata: {url.geturl()}"
+        assert url.path == V2_LIST_PATH or not url.path.endswith("/tables"), f"Legacy table listing: {url.geturl()}"
+    assert _detail_requests(fake_storage_api) == []
+
+
+def test_attach_pages_a_large_bucket(offline_kbc, fake_storage_api):
+    project_pages = [
+        query for url, query in _get_requests(fake_storage_api)
+        if url.path == V2_LIST_PATH and "filter[bucketId]" not in query
+    ]
+    total_tables = len(CRM_V2) + len(BIG_V2)
+    assert len(project_pages) == math.ceil(total_tables / PAGE_LIMIT)
+    assert all(query["page[limit]"] == [str(PAGE_LIMIT)] for query in project_pages)
+    count = offline_kbc.execute(
+        "SELECT count(*) FROM duckdb_tables() WHERE database_name = ? AND schema_name = ?",
+        [ATTACH_NAME, BIG_BUCKET_ID],
+    ).fetchone()[0]
+    assert count == BIG_BUCKET_TABLES
+
+
 def test_native_descriptions_are_comments(offline_kbc):
     assert _table_comment(offline_kbc, "native_typed") == "Native table description"
     columns = _columns(offline_kbc, "native_typed")
@@ -287,64 +348,62 @@ def test_native_descriptions_are_comments(offline_kbc):
     assert columns["name"] == ("VARCHAR", None)
 
 
-def test_untyped_table_column_description_is_comment(offline_kbc):
-    columns = _columns(offline_kbc, "untyped")
-    assert columns["flag"] == ("BOOLEAN", "Untyped flag description")
+def test_native_table_needs_no_detail(offline_kbc, fake_storage_api):
+    assert _describe(offline_kbc, "native_typed")["id"] == "BIGINT"
+    assert _detail_requests(fake_storage_api) == []
+
+
+def test_untyped_table_types_come_from_detail_once(offline_kbc, fake_storage_api):
+    # Listed before the first lookup: provisional VARCHAR, description already native.
+    assert _columns(offline_kbc, "untyped")["flag"] == ("VARCHAR", "Untyped flag description")
     assert _table_comment(offline_kbc, "untyped") is None
+
+    assert _describe(offline_kbc, "untyped")["flag"] == "BOOLEAN"
+    assert _describe(offline_kbc, "untyped")["flag"] == "BOOLEAN"
+    assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.untyped") == 1
+    # The description from table list V2 survives the type resolution.
+    assert _columns(offline_kbc, "untyped")["flag"] == ("BOOLEAN", "Untyped flag description")
 
 
 def test_null_definition_typed_table_reads_storage_type_rows(offline_kbc):
-    columns = _columns(offline_kbc, "kv_typed")
-    assert columns["amount"] == ("DECIMAL(12,2)", None)
-    assert columns["created"] == ("TIMESTAMP", None)
+    columns = _describe(offline_kbc, "kv_typed")
+    assert columns["amount"] == "DECIMAL(12,2)"
+    assert columns["created"] == "TIMESTAMP"
     # Only a non-storage provider types `note`: it is not read for a typed table.
-    assert columns["note"] == ("VARCHAR", None)
+    assert columns["note"] == "VARCHAR"
     assert _table_comment(offline_kbc, "kv_typed") == "KV table description"
 
 
 def test_null_definition_alias_reads_root_storage_type_rows(offline_kbc):
-    columns = _columns(offline_kbc, "alias_typed")
-    assert columns["qty"] == ("BIGINT", None)
+    assert _describe(offline_kbc, "alias_typed")["qty"] == "BIGINT"
 
 
-def test_null_definition_typed_table_without_type_rows_attaches(offline_kbc):
-    columns = _columns(offline_kbc, "bare_typed")
-    assert columns["a"] == ("VARCHAR", None)
-    assert columns["b"] == ("VARCHAR", None)
+def test_null_definition_typed_table_without_type_rows_resolves(offline_kbc):
+    columns = _describe(offline_kbc, "bare_typed")
+    assert columns["a"] == "VARCHAR"
+    assert columns["b"] == "VARCHAR"
 
 
-def test_attach_reads_no_table_detail(offline_kbc, fake_storage_api):
-    detail_requests = [
-        path for method, path in fake_storage_api.requests
-        if method == "GET" and urlsplit(path).path.startswith("/v2/storage/tables/")
-    ]
-    assert detail_requests == []
-    v2_queries = [
-        parse_qs(unquote(urlsplit(path).query)) for method, path in fake_storage_api.requests
-        if method == "GET" and urlsplit(path).path == "/v2/storage/branch/default/table-list"
-    ]
-    project_queries = [query for query in v2_queries if "filter[bucketId]" not in query]
-    assert any("page[after]" in query for query in project_queries), (
-        f"Expected the second table list V2 page to be read through links.next, got: {project_queries}"
-    )
+def test_failing_detail_fails_the_lookup_not_the_catalog(offline_kbc):
+    with pytest.raises(Exception, match="table detail"):
+        _describe(offline_kbc, "broken")
+    # The rest of the catalog still works.
+    assert _describe(offline_kbc, "native_typed")["id"] == "BIGINT"
 
 
-def test_refresh_types_new_alias_from_root_storage_rows(offline_kbc, fake_storage_api):
+def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_api):
     # Past the 2 s refresh throttle, a catalog scan re-reads the bucket.
     time.sleep(2.5)
-    columns = _columns(offline_kbc, "late_alias")
-    assert columns["total"] == ("DECIMAL(10,3)", None)
     assert _table_comment(offline_kbc, "late_alias") == "Late alias description"
+    assert _describe(offline_kbc, "late_alias")["total"] == "DECIMAL(10,3)"
 
-    bucket_v2_requests = [
-        path for method, path in fake_storage_api.requests
-        if method == "GET"
-        and urlsplit(path).path == "/v2/storage/branch/default/table-list"
-        and "filter[bucketId]" in parse_qs(unquote(urlsplit(path).query))
+    bucket_pages = [
+        query for url, query in _get_requests(fake_storage_api)
+        if url.path == V2_LIST_PATH and query.get("filter[bucketId]") == [BUCKET_ID]
     ]
-    assert bucket_v2_requests, "Expected the refresh to read table list V2 filtered to the bucket"
-    detail_requests = [
-        path for method, path in fake_storage_api.requests
-        if method == "GET" and urlsplit(path).path.startswith("/v2/storage/tables/")
-    ]
-    assert detail_requests == []
+    assert bucket_pages, "Expected the refresh to read table list V2 filtered to the bucket"
+    for url, _ in _get_requests(fake_storage_api):
+        assert "columnMetadata" not in url.query or url.path.startswith(DETAIL_PREFIX), url.geturl()
+    # Each table's detail is read at most once, however often it is looked up.
+    ok_details = [path for path in _detail_requests(fake_storage_api) if not path.endswith(".broken")]
+    assert len(ok_details) == len(set(ok_details))

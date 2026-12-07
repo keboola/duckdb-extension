@@ -108,6 +108,15 @@ private:
     //! Table entries keyed by table name (lower-cased for case-insensitive lookup)
     std::unordered_map<std::string, unique_ptr<KeboolaTableEntry>> tables_;
 
+    //! Entries replaced by a type-resolved rebuild. A binder may still hold a
+    //! pointer to the old entry, so it stays alive as long as the schema.
+    std::vector<unique_ptr<KeboolaTableEntry>> retired_entries_;
+
+    //! Read the column types of a table whose types are still provisional and
+    //! rebuild its entry (once per table; the resolved table is cached in
+    //! bucket_ and tables_). Throws IOException when the table detail fails.
+    KeboolaTableEntry &ResolveTableTypes(const std::string &lower_name, KeboolaTableEntry &entry);
+
     //! Timestamp of the last RefreshTables() call (epoch = never refreshed).
     std::chrono::steady_clock::time_point last_refresh_{};
 
