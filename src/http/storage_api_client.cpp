@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cctype>
 #include <stdexcept>
 #include <cstring>
 #include <string>
@@ -258,6 +259,24 @@ void ApplyNativeDefinition(KeboolaTableInfo &table, const NativeDefinition &defi
         }
         col.duckdb_type = MapKeboolaTypeToDuckDB(native.type, native.basetype, precision, scale);
     }
+}
+
+//! Percent-encode every byte of a query value that is not an RFC 3986
+//! unreserved character.
+std::string PercentEncodeQueryValue(const std::string &value) {
+    static constexpr char HEX[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += HEX[c >> 4];
+            out += HEX[c & 0x0F];
+        }
+    }
+    return out;
 }
 
 //! Percent-encode the square brackets of a JSON:API query key; every other
@@ -521,7 +540,7 @@ std::vector<KeboolaTableInfo> StorageApiClient::ListTablesV2(const std::string &
     std::string path = "/v2/storage/branch/default/table-list?include=columns,definition&page%5Blimit%5D=" +
                        std::to_string(TABLE_LIST_V2_PAGE_LIMIT);
     if (!bucket_id.empty()) {
-        path += "&filter%5BbucketId%5D=" + bucket_id;
+        path += "&filter%5BbucketId%5D=" + PercentEncodeQueryValue(bucket_id);
     }
     while (!path.empty()) {
         std::string body;
