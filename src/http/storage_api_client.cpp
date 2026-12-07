@@ -547,12 +547,17 @@ std::vector<KeboolaTableInfo> StorageApiClient::ListTablesV2(const std::string &
 // ResolveColumnTypes — types of one table from its detail
 // ---------------------------------------------------------------------------
 
-void StorageApiClient::ResolveColumnTypes(KeboolaTableInfo &table) {
+bool StorageApiClient::ResolveColumnTypes(KeboolaTableInfo &table) {
     std::string body;
     try {
         // The detail takes no query parameters; it always carries the column
         // metadata and, for an alias, sourceTable.columnMetadata.
         body = http_.Get("/v2/storage/tables/" + table.id);
+    } catch (const KeboolaHttpError &e) {
+        if (e.status() == 404) {
+            return false; // dropped since it was listed
+        }
+        throw IOException("Keboola connection failed (table detail '%s'): %s", table.id, std::string(e.what()));
     } catch (const std::exception &e) {
         throw IOException("Keboola connection failed (table detail '%s'): %s", table.id, std::string(e.what()));
     }
@@ -577,6 +582,7 @@ void StorageApiClient::ResolveColumnTypes(KeboolaTableInfo &table) {
         col.nullable     = it->second->nullable;
     }
     table.types_pending = false;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

@@ -279,12 +279,23 @@ KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
         resolved = *raw;
     }
 
-    connection_->storage_client->ResolveColumnTypes(resolved);
+    const bool exists = connection_->storage_client->ResolveColumnTypes(resolved);
 
     std::lock_guard<std::mutex> guard(tables_mutex_);
     auto it = tables_.find(lower_name);
     if (it == tables_.end()) {
         return nullptr; // dropped while the detail was read
+    }
+    if (!exists) {
+        // Dropped since the list was read: report it as not found, as a
+        // lookup of any other missing table does.
+        retired_entries_.push_back(std::move(it->second));
+        tables_.erase(it);
+        bucket_.tables.erase(
+            std::remove_if(bucket_.tables.begin(), bucket_.tables.end(),
+                           [&](const KeboolaTableInfo &t) { return StringUtil::Lower(t.name) == lower_name; }),
+            bucket_.tables.end());
+        return nullptr;
     }
     auto raw = find_raw();
     if (raw != bucket_.tables.end()) {

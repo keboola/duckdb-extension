@@ -119,8 +119,9 @@ public:
     //! Read one table's detail and take its column types from the KBC.datatype.*
     //! metadata rows (typed: provider `storage`, root source table for an
     //! alias; untyped: any provider). Descriptions stay as listed. Clears
-    //! `types_pending`. Throws IOException when the request fails.
-    void ResolveColumnTypes(KeboolaTableInfo &table);
+    //! `types_pending` and returns true. Returns false when the table no longer
+    //! exists (HTTP 404). Throws IOException when the request fails otherwise.
+    bool ResolveColumnTypes(KeboolaTableInfo &table);
 
     //! Return the project's default storage backend ("snowflake", "bigquery",
     //! …) from the token-verify response, or "" when unavailable.

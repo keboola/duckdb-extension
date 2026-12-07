@@ -138,8 +138,12 @@ UNTYPED_DETAIL = _detail(
     is_typed=False,
 )
 
-# Untyped table whose detail the fake does not serve.
+# Untyped table the fake does not serve a detail for (answers 404, as for a
+# table dropped after the list was read).
 BROKEN_V2 = _v2_item("broken", ["x"], "", None, is_typed=False)
+
+# Untyped table whose detail endpoint fails with a server error.
+FLAKY_V2 = _v2_item("flaky", ["y"], "", None, is_typed=False)
 
 # Alias created after ATTACH: only the per-bucket refresh sees it.
 LATE_ALIAS_V2 = _v2_item("late_alias", ["total"], "Late alias description", None)
@@ -158,7 +162,7 @@ RACED_DETAIL = _detail(
 )
 SLOW_DETAIL_SECONDS = 0.5
 
-CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, RACED_V2]
+CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, FLAKY_V2, RACED_V2]
 DETAILS = {
     detail["id"]: detail
     for detail in [
@@ -244,6 +248,8 @@ class FakeStorageApi(BaseHTTPRequestHandler):
             if path.endswith(".raced"):
                 time.sleep(SLOW_DETAIL_SECONDS)
             self._send(200, copy.deepcopy(DETAILS[path[len(DETAIL_PREFIX):]]))
+        elif path == f"{DETAIL_PREFIX}{BUCKET_ID}.flaky":
+            self._send(500, {"error": "detail is failing"})
         else:
             # Includes the legacy table listings, which the catalog must not read.
             self._send(404, {"error": f"not served: {path}"})
@@ -427,11 +433,27 @@ def test_concurrent_lookups_resolve_a_table_once(offline_kbc, fake_storage_api):
     assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.raced") == 1
 
 
+def test_dropped_table_is_not_found_and_leaves_the_catalog(offline_kbc, fake_storage_api):
+    # `broken` is listed, but its detail answers 404: the table was dropped
+    # after the list was read.
+    for _ in range(2):
+        with pytest.raises(Exception, match="does not exist|not found"):
+            _describe(offline_kbc, "broken")
+    assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.broken") == 1
+    names = {row[0] for row in offline_kbc.execute(
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = ? AND schema_name = ?",
+        [ATTACH_NAME, BUCKET_ID]).fetchall()}
+    assert "broken" not in names
+    # A DROP ... IF EXISTS of it is not an error either.
+    offline_kbc.execute(f'DROP TABLE IF EXISTS {ATTACH_NAME}."{BUCKET_ID}"."broken"')
+
+
 def test_failing_detail_fails_the_lookup_not_the_catalog(offline_kbc):
     with pytest.raises(Exception, match="table detail"):
-        _describe(offline_kbc, "broken")
-    # The rest of the catalog still works.
+        _describe(offline_kbc, "flaky")
+    # The table stays listed, the rest of the catalog still works.
     assert _describe(offline_kbc, "native_typed")["id"] == "BIGINT"
+    assert _table_comment(offline_kbc, "flaky") is None
 
 
 def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_api):
@@ -450,5 +472,7 @@ def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_a
     # The detail endpoint takes no query parameters.
     assert all(not url.query for url, _ in _get_requests(fake_storage_api) if url.path.startswith(DETAIL_PREFIX))
     # Each table's detail is read at most once, however often it is looked up.
-    ok_details = [path for path in _detail_requests(fake_storage_api) if not path.endswith(".broken")]
+    ok_details = [
+        path for path in _detail_requests(fake_storage_api) if not path.endswith((".broken", ".flaky"))
+    ]
     assert len(ok_details) == len(set(ok_details))
