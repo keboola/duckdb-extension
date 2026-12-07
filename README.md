@@ -249,6 +249,18 @@ SELECT keboola_version();
 | `ARRAY`, `OBJECT`, `VARIANT` | `JSON` |
 | `BINARY` | `BLOB` |
 
+### When column types are read
+
+ATTACH lists the project through the paged table list endpoint, which carries
+column types only for typed tables whose definition is complete. The column
+types of an untyped table, of a typed table without a complete native
+definition, and of the columns such a definition leaves out are read from the
+table detail the first time the table is looked up by name (`SELECT`, `DESCRIBE`,
+`INSERT`, ...), once per table. Until then, catalog scans such as
+`information_schema.columns`, `duckdb_columns()` and database browsers list
+those columns as `VARCHAR`. Run `DESCRIBE kbc."in.c-crm".contacts` (or any
+query on the table) to see its real types.
+
 ---
 
 ## Building from Source
