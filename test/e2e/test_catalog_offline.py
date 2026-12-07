@@ -138,6 +138,28 @@ UNTYPED_DETAIL = _detail(
     is_typed=False,
 )
 
+# Typed table whose definition covers only column `a`: `b` is typed from the
+# `storage` rows of the detail, and `a` keeps its native type although the
+# detail's stale row says VARCHAR.
+PARTIAL_V2 = _v2_item(
+    "partial",
+    ["a", "b"],
+    "",
+    {
+        "description": "",
+        "primaryKeysNames": [],
+        "columns": [{"name": "a", "basetype": "NUMERIC", "definition": {"type": "NUMBER", "length": "38,0"}}],
+    },
+)
+PARTIAL_DETAIL = _detail(
+    "partial",
+    ["a", "b"],
+    {
+        "a": [_row("KBC.datatype.type", "VARCHAR")],
+        "b": [_row("KBC.datatype.type", "NUMBER"), _row("KBC.datatype.length", "10,2")],
+    },
+)
+
 # Untyped table the fake does not serve a detail for (answers 404, as for a
 # table dropped after the list was read).
 BROKEN_V2 = _v2_item("broken", ["x"], "", None, is_typed=False)
@@ -162,11 +184,12 @@ RACED_DETAIL = _detail(
 )
 SLOW_DETAIL_SECONDS = 0.5
 
-CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, FLAKY_V2, RACED_V2]
+CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, FLAKY_V2, RACED_V2, PARTIAL_V2]
 DETAILS = {
     detail["id"]: detail
     for detail in [
         KV_TYPED_DETAIL, BARE_TYPED_DETAIL, ALIAS_TYPED_DETAIL, UNTYPED_DETAIL, LATE_ALIAS_DETAIL, RACED_DETAIL,
+        PARTIAL_DETAIL,
     ]
 }
 
@@ -431,6 +454,12 @@ def test_concurrent_lookups_resolve_a_table_once(offline_kbc, fake_storage_api):
     assert errors == []
     assert results == ["BIGINT"] * 4
     assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.raced") == 1
+
+
+def test_partial_definition_types_the_missing_columns_from_the_detail(offline_kbc):
+    columns = _describe(offline_kbc, "partial")
+    assert columns["a"] == "BIGINT"
+    assert columns["b"] == "DECIMAL(10,2)"
 
 
 def test_dropped_table_is_not_found_and_leaves_the_catalog(offline_kbc, fake_storage_api):

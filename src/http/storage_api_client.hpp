@@ -30,6 +30,9 @@ struct KeboolaColumnInfo {
     std::string duckdb_type;   //!< Mapped DuckDB type string, e.g. "BIGINT", "VARCHAR"
     std::string keboola_type;  //!< Raw Keboola type as returned by the API
     bool nullable = true;
+    //! True when the type comes from the native table definition, which the
+    //! detail's metadata rows must not overwrite.
+    bool type_known = false;
     std::string description;   //!< From definition.columns[].definition.description
 };
 

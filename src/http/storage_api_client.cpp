@@ -245,9 +245,10 @@ void ApplyNativeDefinition(KeboolaTableInfo &table, const NativeDefinition &defi
         }
         const NativeColumn &native = it->second;
         col.description = native.description;
-        if (!table.is_typed) {
+        if (!table.is_typed || native.type.empty()) {
             continue;
         }
+        col.type_known = true;
         int precision = 0;
         int scale     = 0;
         ParseTypeLength(native.length, precision, scale);
@@ -503,7 +504,11 @@ static KeboolaTableInfo ParseTableListV2Item(yyjson_val *item) {
     yyjson_val *definition = yyjson_obj_get(item, "definition");
     if (definition && yyjson_is_obj(definition)) {
         ApplyNativeDefinition(table, ParseNativeDefinition(definition));
-        table.types_pending = !table.is_typed;
+        // A typed table is final only when the definition types every column;
+        // an untyped table's definition never carries types.
+        table.types_pending = !table.is_typed ||
+            std::any_of(table.columns.begin(), table.columns.end(),
+                        [](const KeboolaColumnInfo &col) { return !col.type_known; });
     } else {
         table.description   = JsonStrOr(item, "description");
         table.types_pending = true;
@@ -574,8 +579,8 @@ bool StorageApiClient::ResolveColumnTypes(KeboolaTableInfo &table) {
     }
     for (auto &col : table.columns) {
         auto it = by_name.find(col.name);
-        if (it == by_name.end()) {
-            continue;
+        if (col.type_known || it == by_name.end()) {
+            continue; // a column the native definition typed keeps its type
         }
         col.keboola_type = it->second->keboola_type;
         col.duckdb_type  = it->second->duckdb_type;
