@@ -18,6 +18,7 @@
 #include "http/storage_api_client.hpp"
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <chrono>
@@ -86,9 +87,17 @@ public:
     //! Expose bucket info (for keboola_tables() function).
     const KeboolaBucketInfo &GetBucketInfo() const { return bucket_; }
 
-    //! Expose tables map (for keboola_tables() and keboola_pull()).
-    const std::unordered_map<std::string, unique_ptr<KeboolaTableEntry>> &GetTables() const {
-        return tables_;
+    //! Snapshot of the table entries as (lower-cased name, entry) pairs, taken
+    //! under the table lock (for keboola_tables() and keboola_pull()). Entries
+    //! a type resolution replaces stay alive until the schema is destroyed.
+    std::vector<std::pair<std::string, KeboolaTableEntry *>> ListTableEntries() const {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        std::vector<std::pair<std::string, KeboolaTableEntry *>> result;
+        result.reserve(tables_.size());
+        for (auto &kv : tables_) {
+            result.emplace_back(kv.first, kv.second.get());
+        }
+        return result;
     }
 
     //! Refresh tables_ from the Storage API for this bucket only (public for keboola_tables()).
@@ -99,10 +108,18 @@ public:
     //! Transfers ownership.
     void AddTableEntry(const std::string &lower_name,
                        unique_ptr<KeboolaTableEntry> entry) {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
         tables_[lower_name] = std::move(entry);
     }
 
 private:
+    //! Guards tables_, bucket_.tables, retired_entries_ and last_refresh_.
+    //! Never held across an HTTP call or a callback.
+    mutable std::mutex tables_mutex_;
+    //! Serializes type resolutions so two lookups of one pending table read
+    //! its detail once. Taken before tables_mutex_, held across the detail call.
+    std::mutex resolve_mutex_;
+
     KeboolaBucketInfo bucket_;
     std::shared_ptr<KeboolaConnection> connection_;
     //! Table entries keyed by table name (lower-cased for case-insensitive lookup)
@@ -112,10 +129,12 @@ private:
     //! pointer to the old entry, so it stays alive as long as the schema.
     std::vector<unique_ptr<KeboolaTableEntry>> retired_entries_;
 
-    //! Read the column types of a table whose types are still provisional and
-    //! rebuild its entry (once per table; the resolved table is cached in
-    //! bucket_ and tables_). Throws IOException when the table detail fails.
-    KeboolaTableEntry &ResolveTableTypes(const std::string &lower_name, KeboolaTableEntry &entry);
+    //! Return the entry of a table, first reading the column types of a table
+    //! whose types are still provisional and rebuilding its entry (once per
+    //! table; the resolved table is cached in bucket_ and tables_). Returns
+    //! nullptr when the table is not in the catalog. Throws IOException when
+    //! the table detail fails.
+    KeboolaTableEntry *ResolveTableTypes(const std::string &lower_name);
 
     //! Timestamp of the last RefreshTables() call (epoch = never refreshed).
     std::chrono::steady_clock::time_point last_refresh_{};

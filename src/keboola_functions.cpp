@@ -130,7 +130,7 @@ static unique_ptr<FunctionData> KeboolaTablesBindFn(ClientContext &context,
 
         schema_entry.RefreshTables(); // pick up tables created after ATTACH (throttled)
 
-        for (auto &tbl_kv : schema_entry.GetTables()) {
+        for (auto &tbl_kv : schema_entry.ListTableEntries()) {
             const KeboolaTableEntry &tbl = *tbl_kv.second;
             const KeboolaTableInfo &info  = tbl.GetKeboolaTableInfo();
 
@@ -281,7 +281,7 @@ static unique_ptr<FunctionData> KeboolaPullBindFn(ClientContext &context,
         catalog.PullAllTables(context);
         int total = 0;
         for (auto &skv : catalog.GetSchemas()) {
-            total += (int)skv.second->GetTables().size();
+            total += (int)skv.second->ListTableEntries().size();
         }
         bind_data->status_msg = "Pulled " + std::to_string(total) +
                                 " table(s) in \"" + db_name + "\"";
@@ -295,7 +295,7 @@ static unique_ptr<FunctionData> KeboolaPullBindFn(ClientContext &context,
                                    schema_name, db_name);
         }
         sit->second->PullAllTables(context);
-        int total = (int)sit->second->GetTables().size();
+        int total = (int)sit->second->ListTableEntries().size();
         bind_data->status_msg = "Pulled " + std::to_string(total) +
                                 " table(s) from \"" + schema_name + "\"";
 

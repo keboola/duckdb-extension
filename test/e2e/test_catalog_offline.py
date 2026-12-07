@@ -150,10 +150,20 @@ LATE_ALIAS_DETAIL = _detail(
     source_column_metadata={"total": [_row("KBC.datatype.type", "NUMBER"), _row("KBC.datatype.length", "10,3")]},
 )
 
-CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2]
+# Untyped table whose detail answers slowly, so concurrent first lookups overlap.
+RACED_V2 = _v2_item("raced", ["n"], "", None, is_typed=False)
+RACED_DETAIL = _detail(
+    "raced", ["n"], {"n": [_row("KBC.datatype.basetype", "INTEGER", provider="keboola.ex-db-snowflake")]},
+    is_typed=False,
+)
+SLOW_DETAIL_SECONDS = 0.5
+
+CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, RACED_V2]
 DETAILS = {
     detail["id"]: detail
-    for detail in [KV_TYPED_DETAIL, BARE_TYPED_DETAIL, ALIAS_TYPED_DETAIL, UNTYPED_DETAIL, LATE_ALIAS_DETAIL]
+    for detail in [
+        KV_TYPED_DETAIL, BARE_TYPED_DETAIL, ALIAS_TYPED_DETAIL, UNTYPED_DETAIL, LATE_ALIAS_DETAIL, RACED_DETAIL,
+    ]
 }
 
 # A customer-sized bucket: typed tables with a native definition.
@@ -231,6 +241,8 @@ class FakeStorageApi(BaseHTTPRequestHandler):
         elif path == V2_LIST_PATH:
             self._table_list(query)
         elif path.startswith(DETAIL_PREFIX) and path[len(DETAIL_PREFIX):] in DETAILS:
+            if path.endswith(".raced"):
+                time.sleep(SLOW_DETAIL_SECONDS)
             self._send(200, copy.deepcopy(DETAILS[path[len(DETAIL_PREFIX):]]))
         else:
             # Includes the legacy table listings, which the catalog must not read.
@@ -382,6 +394,37 @@ def test_null_definition_typed_table_without_type_rows_resolves(offline_kbc):
     columns = _describe(offline_kbc, "bare_typed")
     assert columns["a"] == "VARCHAR"
     assert columns["b"] == "VARCHAR"
+
+
+def test_concurrent_lookups_resolve_a_table_once(offline_kbc, fake_storage_api):
+    results = []
+    errors = []
+
+    def lookup(cursor):
+        try:
+            results.append(cursor.execute(f'DESCRIBE {ATTACH_NAME}."{BUCKET_ID}"."raced"').fetchall()[0][1])
+        except Exception as exc:  # noqa: BLE001 - collected and asserted below
+            errors.append(exc)
+
+    def scan(cursor):
+        try:
+            for _ in range(5):
+                cursor.execute(
+                    "SELECT count(*) FROM information_schema.tables WHERE table_catalog = ?", [ATTACH_NAME]
+                ).fetchall()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=lookup, args=(offline_kbc.cursor(),)) for _ in range(4)]
+    threads += [threading.Thread(target=scan, args=(offline_kbc.cursor(),)) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+
+    assert errors == []
+    assert results == ["BIGINT"] * 4
+    assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.raced") == 1
 
 
 def test_failing_detail_fails_the_lookup_not_the_catalog(offline_kbc):

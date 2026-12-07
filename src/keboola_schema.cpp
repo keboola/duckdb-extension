@@ -174,11 +174,14 @@ void KeboolaSchemaEntry::RefreshTables() {
     // Throttle: skip if refreshed within the last 2 seconds to avoid API hammering.
     static constexpr int64_t REFRESH_THROTTLE_MS = 2000;
     auto now = std::chrono::steady_clock::now();
-    if (last_refresh_ != std::chrono::steady_clock::time_point{}) {
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - last_refresh_).count();
-        if (elapsed_ms < REFRESH_THROTTLE_MS) {
-            return;
+    {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        if (last_refresh_ != std::chrono::steady_clock::time_point{}) {
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - last_refresh_).count();
+            if (elapsed_ms < REFRESH_THROTTLE_MS) {
+                return;
+            }
         }
     }
 
@@ -189,6 +192,7 @@ void KeboolaSchemaEntry::RefreshTables() {
         return; // leave existing cache intact on network errors
     }
 
+    std::lock_guard<std::mutex> guard(tables_mutex_);
     last_refresh_ = std::chrono::steady_clock::now();
 
     auto &catalog = ParentCatalog();
@@ -219,21 +223,15 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::LookupEntry(
         return nullptr;
     }
 
-    const auto &name = StringUtil::Lower(lookup_info.GetEntryName());
-    auto it = tables_.find(name);
-    if (it != tables_.end()) {
-        return &ResolveTableTypes(name, *it->second);
+    const auto name = StringUtil::Lower(lookup_info.GetEntryName());
+    if (auto *entry = ResolveTableTypes(name)) {
+        return entry;
     }
 
     // Table not found — refresh from the Storage API once and retry.
     // This handles tables created after ATTACH (e.g. with module-scoped connections).
     RefreshTables();
-
-    it = tables_.find(name);
-    if (it == tables_.end()) {
-        return nullptr;
-    }
-    return &ResolveTableTypes(name, *it->second);
+    return ResolveTableTypes(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -245,24 +243,56 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::LookupEntry(
 //! looked up by name. Catalog scans (information_schema, duckdb_tables) list
 //! such a table with provisional VARCHAR columns until then, so listing a
 //! project never costs a request per table.
-KeboolaTableEntry &KeboolaSchemaEntry::ResolveTableTypes(const std::string &lower_name,
-                                                        KeboolaTableEntry &entry) {
-    if (!entry.GetKeboolaTableInfo().types_pending) {
-        return entry;
-    }
-    auto raw = std::find_if(bucket_.tables.begin(), bucket_.tables.end(),
+KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lower_name) {
+    auto find_raw = [&]() {
+        return std::find_if(bucket_.tables.begin(), bucket_.tables.end(),
                             [&](const KeboolaTableInfo &t) { return StringUtil::Lower(t.name) == lower_name; });
-    if (raw == bucket_.tables.end()) {
-        return entry;
+    };
+    {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        auto it = tables_.find(lower_name);
+        if (it == tables_.end()) {
+            return nullptr;
+        }
+        if (!it->second->GetKeboolaTableInfo().types_pending) {
+            return it->second.get();
+        }
     }
-    KeboolaTableInfo resolved = *raw;
-    connection_->storage_client->ResolveColumnTypes(resolved);
-    *raw = resolved;
 
-    auto &slot = tables_[lower_name];
-    retired_entries_.push_back(std::move(slot));
-    slot = MakeTableEntry(ParentCatalog(), resolved);
-    return *slot;
+    // One resolution at a time: a second lookup of the same table waits here
+    // and then finds it resolved, so its detail is read once.
+    std::lock_guard<std::mutex> resolving(resolve_mutex_);
+    KeboolaTableInfo resolved;
+    {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        auto it = tables_.find(lower_name);
+        if (it == tables_.end()) {
+            return nullptr;
+        }
+        if (!it->second->GetKeboolaTableInfo().types_pending) {
+            return it->second.get();
+        }
+        auto raw = find_raw();
+        if (raw == bucket_.tables.end()) {
+            return it->second.get();
+        }
+        resolved = *raw;
+    }
+
+    connection_->storage_client->ResolveColumnTypes(resolved);
+
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    auto it = tables_.find(lower_name);
+    if (it == tables_.end()) {
+        return nullptr; // dropped while the detail was read
+    }
+    auto raw = find_raw();
+    if (raw != bucket_.tables.end()) {
+        *raw = resolved;
+    }
+    retired_entries_.push_back(std::move(it->second));
+    it->second = MakeTableEntry(ParentCatalog(), resolved);
+    return it->second.get();
 }
 
 // ---------------------------------------------------------------------------
@@ -271,13 +301,7 @@ KeboolaTableEntry &KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
 
 void KeboolaSchemaEntry::Scan(ClientContext & /*context*/, CatalogType type,
                                const std::function<void(CatalogEntry &)> &callback) {
-    if (type != CatalogType::TABLE_ENTRY) {
-        return;
-    }
-    RefreshTables(); // lazily pick up tables created after ATTACH (throttled)
-    for (auto &kv : tables_) {
-        callback(*kv.second);
-    }
+    Scan(type, callback);
 }
 
 void KeboolaSchemaEntry::Scan(CatalogType type,
@@ -286,8 +310,9 @@ void KeboolaSchemaEntry::Scan(CatalogType type,
         return;
     }
     RefreshTables(); // lazily pick up tables created after ATTACH (throttled)
-    for (auto &kv : tables_) {
-        callback(*kv.second);
+    // The callback runs on a snapshot, outside the table lock.
+    for (auto &named : ListTableEntries()) {
+        callback(*named.second);
     }
 }
 
@@ -312,14 +337,17 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::CreateTable(
     // Handle IF NOT EXISTS: if the table already exists, return it silently
     const std::string table_name = keboola_compat::GetTableString(create_info);
     std::string lower_name = StringUtil::Lower(table_name);
-    auto existing = tables_.find(lower_name);
-    if (existing != tables_.end()) {
-        if (create_info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT ||
-            create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
-            return existing->second.get();
+    {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        auto existing = tables_.find(lower_name);
+        if (existing != tables_.end()) {
+            if (create_info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT ||
+                create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+                return existing->second.get();
+            }
+            throw CatalogException("Table with name \"%s\" already exists in schema \"%s\"",
+                                   table_name, bucket_.id);
         }
-        throw CatalogException("Table with name \"%s\" already exists in schema \"%s\"",
-                               table_name, bucket_.id);
     }
 
     // Build column definitions for the Storage API
@@ -349,6 +377,8 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::CreateTable(
     KeboolaTableInfo table_info = connection_->storage_client->CreateTable(
         bucket_.id, table_name, col_defs, primary_keys);
 
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+
     // Also update the local bucket_ tables list so it stays in sync
     bucket_.tables.push_back(table_info);
 
@@ -368,24 +398,31 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::CreateTable(
 void KeboolaSchemaEntry::DropEntry(ClientContext & /*context*/, DropInfo &info) {
     if (info.type == CatalogType::TABLE_ENTRY) {
         std::string lower_name = StringUtil::Lower(info.name);
-        auto it = tables_.find(lower_name);
-
-        if (it == tables_.end()) {
-            if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
-                return; // IF EXISTS — silently do nothing
+        std::string table_id;
+        {
+            std::lock_guard<std::mutex> guard(tables_mutex_);
+            auto it = tables_.find(lower_name);
+            if (it == tables_.end()) {
+                if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+                    return; // IF EXISTS — silently do nothing
+                }
+                throw CatalogException("Table with name \"%s\" not found in schema \"%s\"",
+                                       info.name, bucket_.id);
             }
-            throw CatalogException("Table with name \"%s\" not found in schema \"%s\"",
-                                   info.name, bucket_.id);
+            // The full table ID (e.g. "in.c-crm.contacts")
+            table_id = it->second->GetKeboolaTableInfo().id;
         }
-
-        // Get the full table ID (e.g. "in.c-crm.contacts")
-        const std::string &table_id = it->second->GetKeboolaTableInfo().id;
 
         // Drop via Storage API
         connection_->storage_client->DropTable(table_id);
 
-        // Remove from local cache
-        tables_.erase(it);
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        // Remove from local cache; the entry stays alive in case a binder holds it
+        auto it = tables_.find(lower_name);
+        if (it != tables_.end()) {
+            retired_entries_.push_back(std::move(it->second));
+            tables_.erase(it);
+        }
 
         // Also remove from bucket_.tables
         bucket_.tables.erase(
@@ -409,13 +446,13 @@ void KeboolaSchemaEntry::Alter(CatalogTransaction /*transaction*/, AlterInfo & /
 void KeboolaSchemaEntry::PullTable(ClientContext & /*context*/, const std::string &table_name,
                                     const std::string &filter, const std::string &changed_since) {
     std::string lower_name = StringUtil::Lower(table_name);
-    auto it = tables_.find(lower_name);
-    if (it == tables_.end()) {
+    auto *found = ResolveTableTypes(lower_name);
+    if (!found) {
         throw CatalogException("Table \"%s\" not found in schema \"%s\"",
                                table_name, bucket_.id);
     }
 
-    KeboolaTableEntry &entry = *it->second;
+    KeboolaTableEntry &entry = *found;
     const KeboolaTableInfo &tbl_info = entry.GetKeboolaTableInfo();
 
     // Build SELECT * SQL using the same quoting as the normal scan path.
@@ -463,9 +500,8 @@ void KeboolaSchemaEntry::PullAllTables(ClientContext &context) {
     static constexpr int MAX_CONCURRENT = 8;
 
     std::vector<std::string> names;
-    names.reserve(tables_.size());
-    for (auto &kv : tables_) {
-        names.push_back(kv.second->GetKeboolaTableInfo().name);
+    for (auto &named : ListTableEntries()) {
+        names.push_back(named.second->GetKeboolaTableInfo().name);
     }
 
     for (size_t i = 0; i < names.size(); i += MAX_CONCURRENT) {
