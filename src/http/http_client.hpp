@@ -22,15 +22,21 @@ namespace duckdb {
 //! auth or server errors) instead of substring-matching the message text.
 class KeboolaHttpError : public std::runtime_error {
 public:
-    KeboolaHttpError(int status, const std::string &message)
-        : std::runtime_error(message), status_(status) {}
+    KeboolaHttpError(int status, const std::string &message, const std::string &body = "")
+        : std::runtime_error(message), status_(status), body_(body) {}
 
     int status() const {
         return status_;
     }
 
+    //! Raw response body, e.g. a Storage API error object with `code` and `params`.
+    const std::string &body() const {
+        return body_;
+    }
+
 private:
     int status_;
+    std::string body_;
 };
 
 //! Lightweight HTTPS client wrapping cpp-httplib.
@@ -143,12 +149,13 @@ private:
 
             // 4xx — throw immediately (not retriable)
             if (res->status == 401 || res->status == 403) {
-                throw KeboolaHttpError(res->status, "Keboola authentication failed: invalid token");
+                throw KeboolaHttpError(res->status, "Keboola authentication failed: invalid token", res->body);
             }
 
             if (res->status < 200 || res->status >= 300) {
                 throw KeboolaHttpError(res->status, "Keboola HTTP error " + std::to_string(res->status) +
-                                                        ": " + res->body);
+                                                        ": " + res->body,
+                                       res->body);
             }
 
             return res->body;
