@@ -20,6 +20,12 @@ SELECT keboola_version() != '';
 ----
 true
 
+# the version comes from description.yml, so it is a plain X.Y.Z
+query T
+SELECT regexp_full_match(keboola_version(), '[0-9]+\.[0-9]+\.[0-9]+');
+----
+true
+
 ##############################################################################
 # 2. Secret creation — valid inputs
 ##############################################################################
