@@ -1007,15 +1007,17 @@ static void CarryResolvedTypes(std::vector<KeboolaBucketInfo> &buckets,
     }
 }
 
-void KeboolaCatalog::RefreshCatalog() {
+void KeboolaCatalog::RefreshCatalog(bool carry_resolved_types) {
     auto buckets = connection_->storage_client->ListBuckets();
-    std::unordered_map<std::string, KeboolaTableInfo> resolved;
-    for (auto &schema : schemas_) {
-        for (auto &table : schema.second->ResolvedTables()) {
-            resolved[table.id] = std::move(table);
+    if (carry_resolved_types) {
+        std::unordered_map<std::string, KeboolaTableInfo> resolved;
+        for (auto &schema : schemas_) {
+            for (auto &table : schema.second->ResolvedTables()) {
+                resolved[table.id] = std::move(table);
+            }
         }
+        CarryResolvedTypes(buckets, resolved);
     }
-    CarryResolvedTypes(buckets, resolved);
     schemas_.clear();
     BuildSchemas(buckets);
     catalog_loaded_at_ = std::chrono::steady_clock::now();

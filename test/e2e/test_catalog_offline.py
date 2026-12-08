@@ -576,3 +576,12 @@ def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_a
         path for path in _detail_requests(fake_storage_api) if not path.endswith((".broken", ".flaky", ".flaky_drop", ".flaky_create"))
     ]
     assert len(ok_details) == len(set(ok_details))
+
+
+# Last in the module: the fake server and its request log are shared, and the
+# tests above assert that no detail is read twice.
+def test_explicit_refresh_reads_the_column_types_again(offline_kbc, fake_storage_api):
+    before = _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.untyped")
+    offline_kbc.execute(f"SELECT keboola_refresh_catalog('{ATTACH_NAME}')").fetchall()
+    assert _describe(offline_kbc, "untyped")["flag"] == "BOOLEAN"
+    assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.untyped") == before + 1

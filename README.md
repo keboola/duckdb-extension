@@ -269,8 +269,9 @@ table up before copying it (`DESCRIBE kbc."in.c-crm".contacts`), or copy it on
 its own (`CREATE TABLE local.contacts AS SELECT * FROM kbc."in.c-crm".contacts`).
 A scan does not read the detail of every pending table, because that is one
 request per table in a project of thousands of tables. Types that were read
-stay in place when the catalog is rebuilt (`keboola_refresh_catalog`,
-`keboola_tables()`).
+stay in place when the catalog is rebuilt implicitly (`keboola_tables()`, a
+schema that is not found). `keboola_refresh_catalog` resets them, so the next
+lookup of a table reads its types again.
 
 ---
 

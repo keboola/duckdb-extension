@@ -60,7 +60,7 @@ static void KeboolaRefreshCatalogFun(DataChunk &args, ExpressionState &state, Ve
         [&](string_t db_name_str) -> string_t {
             const std::string db_name = db_name_str.GetString();
             auto &catalog = GetKeboolaCatalog(context, db_name);
-            catalog.RefreshCatalog();
+            catalog.RefreshCatalog(/*carry_resolved_types=*/false);
             const std::string msg = "Refreshed catalog for database \"" + db_name + "\"";
             return StringVector::AddString(result, msg);
         });
