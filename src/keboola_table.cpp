@@ -31,6 +31,7 @@ KeboolaTableEntry::KeboolaTableEntry(Catalog &catalog, SchemaCatalogEntry &schem
 
 TableFunction KeboolaTableEntry::GetScanFunction(ClientContext & /*context*/,
                                                   unique_ptr<FunctionData> &bind_data) {
+    ThrowIfTypesUnresolved();
     auto func = KeboolaGetScanFunction();
 
     // Phase 6: lazy snapshot — pull this table on first scan if not yet loaded.

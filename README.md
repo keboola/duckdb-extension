@@ -251,6 +251,30 @@ SELECT keboola_version();
 | `ARRAY`, `OBJECT`, `VARIANT` | `JSON` |
 | `BINARY` | `BLOB` |
 
+### When column types are read
+
+ATTACH lists the project through the paged table list endpoint, which carries
+column types only for typed tables whose definition is complete. The column
+types of an untyped table, of a typed table without a complete native
+definition, and of the columns such a definition leaves out are read from the
+table detail the first time the table is looked up by name (`SELECT`, `DESCRIBE`,
+`INSERT`, ...), once per table. Until then, catalog scans such as
+`information_schema.columns`, `duckdb_columns()` and database browsers list
+those columns as `VARCHAR`. Run `DESCRIBE kbc."in.c-crm".contacts` (or any
+query on the table) to see its real types.
+
+Anything that builds a schema from a catalog scan sees the same provisional
+types: `COPY FROM DATABASE kbc TO local` and `EXPORT DATABASE` create the
+columns of an untyped table, or of a typed table without a complete native
+definition, as `VARCHAR` unless the table was looked up first. Look such a
+table up before copying it (`DESCRIBE kbc."in.c-crm".contacts`), or copy it on
+its own (`CREATE TABLE local.contacts AS SELECT * FROM kbc."in.c-crm".contacts`).
+A scan does not read the detail of every pending table, because that is one
+request per table in a project of thousands of tables. Types that were read
+stay in place when the catalog is rebuilt implicitly (`keboola_tables()`, a
+schema that is not found). `keboola_refresh_catalog` resets them, so the next
+lookup of a table reads its types again.
+
 ---
 
 ## Building from Source

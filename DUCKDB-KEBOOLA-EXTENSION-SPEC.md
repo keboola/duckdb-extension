@@ -502,8 +502,8 @@ duckdb-keboola/
 | Create workspace | Storage API | POST | `/v2/storage/workspaces` |
 | Delete workspace | Storage API | DELETE | `/v2/storage/workspaces/{id}` |
 | List buckets | Storage API | GET | `/v2/storage/buckets` |
-| List tables (columns, PK, column metadata) | Storage API | GET | `/v2/storage/tables?include=columns,columnMetadata,sourceColumnMetadata` (per bucket: `/v2/storage/buckets/{bucketId}/tables?...`) |
-| Native table definitions + descriptions | Storage API | GET | `/v2/storage/branch/default/table-list?include=definition` (cursor-paged; `filter[bucketId]` per bucket) |
+| List tables (columns, PK, native definitions + descriptions) | Storage API | GET | `/v2/storage/branch/default/table-list?include=columns,definition&page[limit]=200` (cursor-paged via `links.next`; `filter[bucketId]` per bucket) |
+| Column types of untyped / null-definition tables | Storage API | GET | `/v2/storage/tables/{tableId}` (no query parameters; always carries column metadata; once per table, on first lookup) |
 | Create bucket | Storage API | POST | `/v2/storage/buckets` |
 | Create table | Storage API | POST | `/v2/storage/buckets/{bucketId}/tables-definition` |
 | Delete table | Storage API | DELETE | `/v2/storage/tables/{tableId}` |

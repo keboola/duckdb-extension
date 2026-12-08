@@ -82,8 +82,10 @@ public:
         return age > CATALOG_TTL_SECONDS;
     }
 
-    //! Re-fetch bucket list from Storage API and rebuild schemas_.
-    void RefreshCatalog();
+    //! Re-fetch bucket list from Storage API and rebuild schemas_. With
+    //! carry_resolved_types, tables with unchanged columns keep the column types
+    //! already read from their detail; without it every table reads them again.
+    void RefreshCatalog(bool carry_resolved_types = true);
 
     // -----------------------------------------------------------------------
     // Phase 6: SNAPSHOT / keboola_pull()

@@ -30,6 +30,9 @@ struct KeboolaColumnInfo {
     std::string duckdb_type;   //!< Mapped DuckDB type string, e.g. "BIGINT", "VARCHAR"
     std::string keboola_type;  //!< Raw Keboola type as returned by the API
     bool nullable = true;
+    //! True when the type comes from the native table definition, which the
+    //! detail's metadata rows must not overwrite.
+    bool type_known = false;
     std::string description;   //!< From definition.columns[].definition.description
 };
 
@@ -40,6 +43,14 @@ struct KeboolaTableInfo {
     std::string bucket_id;     //!< e.g. "in.c-crm"
     std::string description;   //!< From table list V2: definition.description, or the item description when the definition is null
     bool is_typed = false;     //!< Typed: types from definition or `storage` KBC.datatype.* rows; untyped: any KBC.datatype.*
+    //! True while the column types are provisional (VARCHAR): an untyped table,
+    //! or a typed table whose V2 definition is null. StorageApiClient::
+    //! ResolveColumnTypes() reads the table detail once and clears it.
+    bool types_pending = false;
+    //! Message of the failed detail request of the last type resolution; set on
+    //! the catalog entry only, so a statement that needs the column types can
+    //! report the failure while a lookup that does not need them still succeeds.
+    std::string types_error;
     std::vector<std::string> primary_key;
     std::vector<KeboolaColumnInfo> columns;
 
@@ -103,15 +114,24 @@ public:
     KeboolaBranchInfo ResolveBranch(const std::string &branch_name = "");
 
     //! List all buckets visible to the token, including tables, native
-    //! descriptions and column types.  Reads the table list V2 endpoint with
-    //! include=definition; a typed table whose definition the list leaves null
-    //! takes its column types from the `storage` KBC.datatype.* rows of the
-    //! legacy table list.
+    //! descriptions and the column types the native definition carries.  Reads
+    //! only the cursor-paged table list V2; a table without native column types
+    //! comes back with `types_pending` set (see ResolveColumnTypes).
+    //! A failing table list is an error (IOException), not an empty catalog:
+    //! attaching a project whose tables cannot be read must not look like a
+    //! project without tables.
     std::vector<KeboolaBucketInfo> ListBuckets();
 
-    //! Fetch all tables for a single bucket, including column metadata.
+    //! Fetch all tables of a single bucket from table list V2.
     //! Faster than ListBuckets() when only one bucket needs refreshing.
     std::vector<KeboolaTableInfo> FetchBucketTables(const std::string &bucket_id);
+
+    //! Read one table's detail and take its column types from the KBC.datatype.*
+    //! metadata rows (typed: provider `storage`, root source table for an
+    //! alias; untyped: any provider). Descriptions stay as listed. Clears
+    //! `types_pending` and returns true. Returns false when the table no longer
+    //! exists (HTTP 404). Throws IOException when the request fails otherwise.
+    bool ResolveColumnTypes(KeboolaTableInfo &table);
 
     //! Return the project's default storage backend ("snowflake", "bigquery",
     //! …) from the token-verify response, or "" when unavailable.
@@ -194,12 +214,9 @@ private:
     bool token_info_cached_ = false;
     const TokenInfo &GetTokenInfo();
 
-    //! Fill descriptions and typed-table column types from the native
-    //! definition, read from table list V2 (one cursor-paged sweep, optionally
-    //! limited to one bucket, no per-table requests). A typed table the list
-    //! leaves without a definition keeps its `storage`-row types and takes the
-    //! list item's table description.
-    void ApplyNativeDefinitions(std::vector<KeboolaTableInfo *> &tables, const std::string &bucket_id);
+    //! Read table list V2 (cursor-paged, optionally limited to one bucket) and
+    //! build the tables with names, primary keys, descriptions and native types.
+    std::vector<KeboolaTableInfo> ListTablesV2(const std::string &bucket_id);
 
     //! Parse column-level metadata from the JSON "columnMetadata" field of a column object.
     //! Returns the best DuckDB type string, using the mapping priority defined in type_mapper.
