@@ -263,6 +263,7 @@ KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
     // and then finds it resolved, so its detail is read once.
     std::lock_guard<std::mutex> resolving(resolve_mutex_);
     KeboolaTableInfo resolved;
+    const KeboolaTableEntry *pending_entry = nullptr;
     {
         std::lock_guard<std::mutex> guard(tables_mutex_);
         auto it = tables_.find(lower_name);
@@ -277,6 +278,7 @@ KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
             return it->second.get();
         }
         resolved = *raw;
+        pending_entry = it->second.get();
     }
 
     const bool exists = connection_->storage_client->ResolveColumnTypes(resolved);
@@ -285,6 +287,13 @@ KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
     auto it = tables_.find(lower_name);
     if (it == tables_.end()) {
         return nullptr; // dropped while the detail was read
+    }
+    // The name may now belong to another table (dropped and created again
+    // while the detail was read): that entry is current, the detail is not.
+    // Retired entries stay alive, so the pointer comparison cannot match a
+    // recycled address.
+    if (it->second.get() != pending_entry) {
+        return it->second.get();
     }
     if (!exists) {
         // Dropped since the list was read: report it as not found, as a
