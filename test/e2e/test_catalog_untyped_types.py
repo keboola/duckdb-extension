@@ -51,33 +51,34 @@ def untyped_table(storage_api, test_bucket, test_prefix):
 
 
 @pytest.fixture
-def alias_of_untyped(storage_api, untyped_table):
-    """Alias of the untyped table in a bucket of its own; yields the alias table id."""
+def alias_of_typed(storage_api, typed_test_table):
+    """Alias of a typed table in a bucket of its own; yields the alias table id."""
     bucket = storage_api.create_bucket("out", f"duckdbalias-{uuid.uuid4().hex[:8]}")
     bucket_id = bucket["id"]
     try:
         r = storage_api.session.post(
             f"{storage_api.base_url}/v2/storage/buckets/{bucket_id}/table-aliases",
-            data={"sourceTable": untyped_table["table_id"], "name": "untyped_alias"},
+            data={"sourceTable": typed_test_table["table_id"], "name": "typed_alias"},
             timeout=60,
         )
         assert r.ok, f"alias creation failed: {r.status_code} {r.text[:500]}"
         created = r.json()
         if isinstance(created, dict) and "status" in created and "id" in created:
             storage_api.wait_for_job(str(created["id"]))
-        yield f"{bucket_id}.untyped_alias"
+        yield f"{bucket_id}.typed_alias"
     finally:
         storage_api.delete_bucket(bucket_id, force=True)
 
 
-def test_alias_gets_non_varchar_types_from_the_parameterless_detail(kbc, alias_of_untyped):
-    # The alias carries no column metadata of its own: its types come from
-    # sourceTable.columnMetadata of the detail, which is requested without
-    # any include parameter.
+def test_typed_alias_keeps_the_types_of_its_source_table(kbc, alias_of_typed):
+    # An alias created after ATTACH is listed by the bucket refresh; its types
+    # come from the V2 definition or, when that is null, from the root's
+    # `storage` rows in sourceTable.columnMetadata of the parameterless detail.
     time.sleep(REFRESH_THROTTLE_WAIT_SECONDS)
-    columns = {row[0]: row[1] for row in kbc.execute(f"DESCRIBE {kbc_table_ref(alias_of_untyped)};").fetchall()}
-    assert columns["amount"] != "VARCHAR", f"alias amount stayed VARCHAR: {columns}"
-    assert columns["flag"] == "BOOLEAN", f"alias flag was not typed from the source metadata: {columns}"
+    columns = {row[0]: row[1] for row in kbc.execute(f"DESCRIBE {kbc_table_ref(alias_of_typed)};").fetchall()}
+    assert columns["col_bigint"] == "BIGINT", f"alias lost the source types: {columns}"
+    assert columns["col_boolean"] == "BOOLEAN", f"alias lost the source types: {columns}"
+    assert columns["col_double"] == "DOUBLE", f"alias lost the source types: {columns}"
 
 
 def test_untyped_table_gets_non_varchar_types_from_the_detail(kbc, untyped_table):
