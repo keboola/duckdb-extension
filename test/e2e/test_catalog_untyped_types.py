@@ -70,10 +70,20 @@ def alias_of_typed(storage_api, typed_test_table):
         storage_api.delete_bucket(bucket_id, force=True)
 
 
-def test_typed_alias_keeps_the_types_of_its_source_table(kbc, alias_of_typed):
-    # An alias created after ATTACH is listed by the bucket refresh; its types
-    # come from the V2 definition or, when that is null, from the root's
-    # `storage` rows in sourceTable.columnMetadata of the parameterless detail.
+def test_typed_alias_keeps_the_types_of_its_source_table(kbc, storage_api, alias_of_typed):
+    # The alias is typed from the root's `storage` rows in
+    # sourceTable.columnMetadata of the parameterless detail only when its V2
+    # definition is null, so the test first checks that the list carries none.
+    bucket_id = alias_of_typed.rsplit(".", 1)[0]
+    listing = storage_api.get(
+        "/branch/default/table-list",
+        params={"include": "columns,definition", "filter[bucketId]": bucket_id, "page[limit]": 200},
+    )
+    items = {item["id"]: item for item in listing["data"]}
+    assert alias_of_typed in items, f"alias missing from the table list: {sorted(items)}"
+    assert not isinstance(items[alias_of_typed].get("definition"), dict), (
+        f"the list carries a definition for the alias, so the detail is never read: {items[alias_of_typed]}"
+    )
     time.sleep(REFRESH_THROTTLE_WAIT_SECONDS)
     columns = {row[0]: row[1] for row in kbc.execute(f"DESCRIBE {kbc_table_ref(alias_of_typed)};").fetchall()}
     assert columns["col_bigint"] == "BIGINT", f"alias lost the source types: {columns}"
