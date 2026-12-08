@@ -257,6 +257,7 @@ class FakeStorageApi(BaseHTTPRequestHandler):
             items += CRM_V2 + [LATE_ALIAS_V2]
         if bucket_filter in (None, BIG_BUCKET_ID):
             items += BIG_V2
+        items = [item for item in items if item["id"] not in self.server.dropped]
         limit = min(int(query.get("page[limit]", ["100"])[0]), PAGE_LIMIT)
         offset = int(query.get("page[after]", ["0"])[0])
         page = items[offset:offset + limit]
@@ -290,6 +291,10 @@ class FakeStorageApi(BaseHTTPRequestHandler):
             if path.endswith(".raced"):
                 time.sleep(SLOW_DETAIL_SECONDS)
             self._send(200, copy.deepcopy(DETAILS[path[len(DETAIL_PREFIX):]]))
+        elif path == f"{DETAIL_PREFIX}{BUCKET_ID}.broken":
+            # The table is gone: the detail answers 404 and the list stops serving it.
+            self.server.dropped.add(f"{BUCKET_ID}.broken")
+            self._send(404, {"error": "table not found"})
         elif path in [f"{DETAIL_PREFIX}{BUCKET_ID}.{name}" for name in FLAKY_TABLES]:
             self._send(500, {"error": "detail is failing"})
         else:
@@ -316,6 +321,7 @@ class FakeStorageApi(BaseHTTPRequestHandler):
 def fake_storage_api():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeStorageApi)
     server.requests = []
+    server.dropped = set()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
