@@ -132,8 +132,10 @@ private:
     //! Return the entry of a table, first reading the column types of a table
     //! whose types are still provisional and rebuilding its entry (once per
     //! table; the resolved table is cached in bucket_ and tables_). Returns
-    //! nullptr when the table is not in the catalog. Throws IOException when
-    //! the table detail fails.
+    //! nullptr when the table is not in the catalog. When the table detail
+    //! fails, the returned entry keeps its provisional types and carries the
+    //! failure (KeboolaTableEntry::ThrowIfTypesUnresolved); the next lookup
+    //! reads the detail again.
     KeboolaTableEntry *ResolveTableTypes(const std::string &lower_name);
 
     //! Timestamp of the last RefreshTables() call (epoch = never refreshed).

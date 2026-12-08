@@ -180,6 +180,11 @@ BROKEN_V2 = _v2_item("broken", ["x"], "", None, is_typed=False)
 # Untyped table whose detail endpoint fails with a server error.
 FLAKY_V2 = _v2_item("flaky", ["y"], "", None, is_typed=False)
 
+# Untyped tables with a failing detail that only DDL statements look up.
+FLAKY_DROP_V2 = _v2_item("flaky_drop", ["y"], "", None, is_typed=False)
+FLAKY_CREATE_V2 = _v2_item("flaky_create", ["y"], "", None, is_typed=False)
+FLAKY_TABLES = ("flaky", "flaky_drop", "flaky_create")
+
 # Alias created after ATTACH: only the per-bucket refresh sees it.
 LATE_ALIAS_V2 = _v2_item("late_alias", ["total"], "Late alias description", None)
 LATE_ALIAS_DETAIL = _detail(
@@ -198,7 +203,7 @@ RACED_DETAIL = _detail(
 SLOW_DETAIL_SECONDS = 0.5
 
 CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, FLAKY_V2, RACED_V2, PARTIAL_V2,
-           BASETYPE_ONLY_V2]
+           BASETYPE_ONLY_V2, FLAKY_DROP_V2, FLAKY_CREATE_V2]
 DETAILS = {
     detail["id"]: detail
     for detail in [
@@ -285,7 +290,7 @@ class FakeStorageApi(BaseHTTPRequestHandler):
             if path.endswith(".raced"):
                 time.sleep(SLOW_DETAIL_SECONDS)
             self._send(200, copy.deepcopy(DETAILS[path[len(DETAIL_PREFIX):]]))
-        elif path == f"{DETAIL_PREFIX}{BUCKET_ID}.flaky":
+        elif path in [f"{DETAIL_PREFIX}{BUCKET_ID}.{name}" for name in FLAKY_TABLES]:
             self._send(500, {"error": "detail is failing"})
         else:
             # Includes the legacy table listings, which the catalog must not read.
@@ -525,6 +530,18 @@ def test_failing_detail_fails_the_lookup_not_the_catalog(offline_kbc):
     assert _table_comment(offline_kbc, "flaky") is None
 
 
+def test_failing_detail_fails_a_write_to_the_table(offline_kbc):
+    with pytest.raises(Exception, match="table detail"):
+        offline_kbc.execute(f'INSERT INTO {ATTACH_NAME}."{BUCKET_ID}"."flaky" (y) VALUES (\'v\')')
+
+
+def test_failing_detail_does_not_fail_if_exists_statements(offline_kbc, fake_storage_api):
+    # Neither statement needs the column types of the table it looks up.
+    offline_kbc.execute(f'CREATE TABLE IF NOT EXISTS {ATTACH_NAME}."{BUCKET_ID}"."flaky_create" (y VARCHAR)')
+    offline_kbc.execute(f'DROP TABLE IF EXISTS {ATTACH_NAME}."{BUCKET_ID}"."flaky_drop"')
+    assert ("DELETE", f"{DETAIL_PREFIX}{BUCKET_ID}.flaky_drop") in fake_storage_api.requests
+
+
 def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_api):
     # Past the 2 s refresh throttle, a catalog scan re-reads the bucket.
     time.sleep(2.5)
@@ -542,6 +559,6 @@ def test_refresh_lists_new_alias_and_types_it_lazily(offline_kbc, fake_storage_a
     assert all(not url.query for url, _ in _get_requests(fake_storage_api) if url.path.startswith(DETAIL_PREFIX))
     # Each table's detail is read at most once, however often it is looked up.
     ok_details = [
-        path for path in _detail_requests(fake_storage_api) if not path.endswith((".broken", ".flaky"))
+        path for path in _detail_requests(fake_storage_api) if not path.endswith((".broken", ".flaky", ".flaky_drop", ".flaky_create"))
     ]
     assert len(ok_details) == len(set(ok_details))

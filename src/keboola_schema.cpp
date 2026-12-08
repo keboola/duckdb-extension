@@ -281,7 +281,18 @@ KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
         pending_entry = it->second.get();
     }
 
-    const bool exists = connection_->storage_client->ResolveColumnTypes(resolved);
+    // A failed detail request does not fail the lookup: DROP / CREATE ... IF
+    // [NOT] EXISTS need no column types. The entry carries the failure instead,
+    // and every statement that reads or writes rows reports it.
+    const KeboolaTableInfo provisional = resolved;
+    std::string failure;
+    bool exists = true;
+    try {
+        exists = connection_->storage_client->ResolveColumnTypes(resolved);
+    } catch (const std::exception &e) {
+        failure = e.what();
+        resolved = provisional;
+    }
 
     std::lock_guard<std::mutex> guard(tables_mutex_);
     auto it = tables_.find(lower_name);
@@ -306,9 +317,14 @@ KeboolaTableEntry *KeboolaSchemaEntry::ResolveTableTypes(const std::string &lowe
             bucket_.tables.end());
         return nullptr;
     }
-    auto raw = find_raw();
-    if (raw != bucket_.tables.end()) {
-        *raw = resolved;
+    if (failure.empty()) {
+        auto raw = find_raw();
+        if (raw != bucket_.tables.end()) {
+            *raw = resolved;
+        }
+    } else {
+        // bucket_.tables keeps the pending row, so the next lookup retries.
+        resolved.types_error = failure;
     }
     retired_entries_.push_back(std::move(it->second));
     it->second = MakeTableEntry(ParentCatalog(), resolved);
@@ -473,6 +489,7 @@ void KeboolaSchemaEntry::PullTable(ClientContext & /*context*/, const std::strin
     }
 
     KeboolaTableEntry &entry = *found;
+    entry.ThrowIfTypesUnresolved();
     const KeboolaTableInfo &tbl_info = entry.GetKeboolaTableInfo();
 
     // Build SELECT * SQL using the same quoting as the normal scan path.

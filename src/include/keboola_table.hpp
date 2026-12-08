@@ -30,6 +30,15 @@ public:
 
     const KeboolaTableInfo &GetKeboolaTableInfo() const { return table_info_; }
 
+    //! Throws IOException when the last attempt to read this table's column
+    //! types failed. Statements that read or write rows call it; a lookup that
+    //! needs no column types (DROP / CREATE ... IF [NOT] EXISTS) does not.
+    void ThrowIfTypesUnresolved() const {
+        if (!table_info_.types_error.empty()) {
+            throw IOException("%s", table_info_.types_error);
+        }
+    }
+
     //! Access the shared connection (used by KeboolaInsert to reach the Importer).
     std::shared_ptr<KeboolaConnection> GetConnection() const { return connection_; }
 

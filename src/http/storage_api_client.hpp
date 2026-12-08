@@ -47,6 +47,10 @@ struct KeboolaTableInfo {
     //! or a typed table whose V2 definition is null. StorageApiClient::
     //! ResolveColumnTypes() reads the table detail once and clears it.
     bool types_pending = false;
+    //! Message of the failed detail request of the last type resolution; set on
+    //! the catalog entry only, so a statement that needs the column types can
+    //! report the failure while a lookup that does not need them still succeeds.
+    std::string types_error;
     std::vector<std::string> primary_key;
     std::vector<KeboolaColumnInfo> columns;
 

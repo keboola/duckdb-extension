@@ -207,6 +207,7 @@ PhysicalOperator &KeboolaCatalog::PlanInsert(ClientContext & /*context*/,
                                               LogicalInsert &op,
                                               optional_ptr<PhysicalOperator> plan) {
     D_ASSERT(plan);
+    op.table.Cast<KeboolaTableEntry>().ThrowIfTypesUnresolved();
 
     // When only a subset of columns is specified (e.g. INSERT INTO t (a, b) VALUES ...)
     // the child plan produces only those columns.  We must expand the chunk to the full
