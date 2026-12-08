@@ -160,6 +160,19 @@ PARTIAL_DETAIL = _detail(
     },
 )
 
+# Typed table whose definition gives a column a base type but no native type:
+# the base type types it and no detail is read.
+BASETYPE_ONLY_V2 = _v2_item(
+    "basetype_only",
+    ["n"],
+    "",
+    {
+        "description": "",
+        "primaryKeysNames": [],
+        "columns": [{"name": "n", "basetype": "INTEGER", "definition": {"nullable": True}}],
+    },
+)
+
 # Untyped table the fake does not serve a detail for (answers 404, as for a
 # table dropped after the list was read).
 BROKEN_V2 = _v2_item("broken", ["x"], "", None, is_typed=False)
@@ -184,7 +197,8 @@ RACED_DETAIL = _detail(
 )
 SLOW_DETAIL_SECONDS = 0.5
 
-CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, FLAKY_V2, RACED_V2, PARTIAL_V2]
+CRM_V2 = [NATIVE_TYPED_V2, KV_TYPED_V2, BARE_TYPED_V2, ALIAS_TYPED_V2, UNTYPED_V2, BROKEN_V2, FLAKY_V2, RACED_V2, PARTIAL_V2,
+           BASETYPE_ONLY_V2]
 DETAILS = {
     detail["id"]: detail
     for detail in [
@@ -480,6 +494,12 @@ def test_partial_definition_types_the_missing_columns_from_the_detail(offline_kb
     columns = _describe(offline_kbc, "partial")
     assert columns["a"] == "BIGINT"
     assert columns["b"] == "DECIMAL(10,2)"
+
+
+def test_base_type_without_native_type_types_the_column_without_a_detail(offline_kbc, fake_storage_api):
+    assert _columns(offline_kbc, "basetype_only")["n"][0] == "BIGINT"
+    assert _describe(offline_kbc, "basetype_only")["n"] == "BIGINT"
+    assert f"{DETAIL_PREFIX}{BUCKET_ID}.basetype_only" not in _detail_requests(fake_storage_api)
 
 
 def test_dropped_table_is_not_found_and_leaves_the_catalog(offline_kbc, fake_storage_api):

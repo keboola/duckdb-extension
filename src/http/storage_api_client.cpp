@@ -245,7 +245,9 @@ void ApplyNativeDefinition(KeboolaTableInfo &table, const NativeDefinition &defi
         }
         const NativeColumn &native = it->second;
         col.description = native.description;
-        if (!table.is_typed || native.type.empty()) {
+        // A column with neither a native type nor a base type stays untyped;
+        // one with only a base type is typed from it.
+        if (!table.is_typed || (native.type.empty() && native.basetype.empty())) {
             continue;
         }
         col.type_known = true;
