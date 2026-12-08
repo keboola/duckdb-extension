@@ -425,6 +425,14 @@ def test_untyped_table_types_come_from_detail_once(offline_kbc, fake_storage_api
     assert _columns(offline_kbc, "untyped")["flag"] == ("BOOLEAN", "Untyped flag description")
 
 
+def test_resolved_types_survive_a_catalog_rebuild(offline_kbc, fake_storage_api):
+    assert _describe(offline_kbc, "untyped")["flag"] == "BOOLEAN"
+    # keboola_tables() rebuilds the catalog from the list.
+    offline_kbc.execute(f"SELECT count(*) FROM keboola_tables('{ATTACH_NAME}')").fetchall()
+    assert _describe(offline_kbc, "untyped")["flag"] == "BOOLEAN"
+    assert _detail_requests(fake_storage_api).count(f"{DETAIL_PREFIX}{BUCKET_ID}.untyped") == 1
+
+
 def test_null_definition_typed_table_reads_storage_type_rows(offline_kbc):
     columns = _describe(offline_kbc, "kv_typed")
     assert columns["amount"] == "DECIMAL(12,2)"

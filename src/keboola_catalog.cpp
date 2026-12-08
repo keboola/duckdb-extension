@@ -973,8 +973,49 @@ PhysicalOperator &KeboolaCatalog::PlanUpdate(ClientContext & /*context*/,
 // Phase 6: RefreshCatalog
 // ---------------------------------------------------------------------------
 
+//! A table the fresh list reports with pending types takes the column types the
+//! previous catalog resolved, as long as the table has the same columns, so a
+//! rebuild does not repeat the detail request of every table.
+static void CarryResolvedTypes(std::vector<KeboolaBucketInfo> &buckets,
+                               const std::unordered_map<std::string, KeboolaTableInfo> &resolved) {
+    for (auto &bucket : buckets) {
+        for (auto &table : bucket.tables) {
+            auto prior = resolved.find(table.id);
+            if (!table.types_pending || prior == resolved.end() ||
+                prior->second.columns.size() != table.columns.size()) {
+                continue;
+            }
+            bool same_columns = true;
+            for (size_t i = 0; i < table.columns.size(); i++) {
+                same_columns = same_columns && table.columns[i].name == prior->second.columns[i].name;
+            }
+            if (!same_columns) {
+                continue;
+            }
+            for (size_t i = 0; i < table.columns.size(); i++) {
+                auto &col = table.columns[i];
+                if (col.type_known) {
+                    continue; // typed by the fresh native definition
+                }
+                const auto &old = prior->second.columns[i];
+                col.keboola_type = old.keboola_type;
+                col.duckdb_type  = old.duckdb_type;
+                col.nullable     = old.nullable;
+            }
+            table.types_pending = false;
+        }
+    }
+}
+
 void KeboolaCatalog::RefreshCatalog() {
     auto buckets = connection_->storage_client->ListBuckets();
+    std::unordered_map<std::string, KeboolaTableInfo> resolved;
+    for (auto &schema : schemas_) {
+        for (auto &table : schema.second->ResolvedTables()) {
+            resolved[table.id] = std::move(table);
+        }
+    }
+    CarryResolvedTypes(buckets, resolved);
     schemas_.clear();
     BuildSchemas(buckets);
     catalog_loaded_at_ = std::chrono::steady_clock::now();

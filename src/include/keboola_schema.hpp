@@ -100,6 +100,19 @@ public:
         return result;
     }
 
+    //! Tables whose column types are final (read from the list or the detail),
+    //! so a catalog rebuild can carry the types of resolved tables over.
+    std::vector<KeboolaTableInfo> ResolvedTables() const {
+        std::lock_guard<std::mutex> guard(tables_mutex_);
+        std::vector<KeboolaTableInfo> result;
+        for (const auto &table : bucket_.tables) {
+            if (!table.types_pending) {
+                result.push_back(table);
+            }
+        }
+        return result;
+    }
+
     //! Refresh tables_ from the Storage API for this bucket only (public for keboola_tables()).
     //! Throttled: at most one HTTP call per 2 seconds per schema entry.
     void RefreshTables();
