@@ -9,6 +9,7 @@ called without query parameters, returns the column metadata.
 """
 
 import time
+import uuid
 
 import pytest
 from conftest import kbc_table_ref
@@ -47,6 +48,36 @@ def untyped_table(storage_api, test_bucket, test_prefix):
         yield {"bucket_id": test_bucket, "table_id": table_id}
     finally:
         storage_api.delete_table(table_id)
+
+
+@pytest.fixture
+def alias_of_untyped(storage_api, untyped_table):
+    """Alias of the untyped table in a bucket of its own; yields the alias table id."""
+    bucket = storage_api.create_bucket("out", f"duckdbalias-{uuid.uuid4().hex[:8]}")
+    bucket_id = bucket["id"]
+    try:
+        r = storage_api.session.post(
+            f"{storage_api.base_url}/v2/storage/buckets/{bucket_id}/table-aliases",
+            data={"sourceTable": untyped_table["table_id"], "name": "untyped_alias"},
+            timeout=60,
+        )
+        assert r.ok, f"alias creation failed: {r.status_code} {r.text[:500]}"
+        created = r.json()
+        if isinstance(created, dict) and "status" in created and "id" in created:
+            storage_api.wait_for_job(str(created["id"]))
+        yield f"{bucket_id}.untyped_alias"
+    finally:
+        storage_api.delete_bucket(bucket_id, force=True)
+
+
+def test_alias_gets_non_varchar_types_from_the_parameterless_detail(kbc, alias_of_untyped):
+    # The alias carries no column metadata of its own: its types come from
+    # sourceTable.columnMetadata of the detail, which is requested without
+    # any include parameter.
+    time.sleep(REFRESH_THROTTLE_WAIT_SECONDS)
+    columns = {row[0]: row[1] for row in kbc.execute(f"DESCRIBE {kbc_table_ref(alias_of_untyped)};").fetchall()}
+    assert columns["amount"] != "VARCHAR", f"alias amount stayed VARCHAR: {columns}"
+    assert columns["flag"] == "BOOLEAN", f"alias flag was not typed from the source metadata: {columns}"
 
 
 def test_untyped_table_gets_non_varchar_types_from_the_detail(kbc, untyped_table):
