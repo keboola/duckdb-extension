@@ -323,6 +323,8 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
     // Build output column map: maps output col index → data col index (or -1 = row-id).
     // This lets the scan function output the correct row index for virtual row-id columns
     // rather than trying to cast actual row data to BIGINT.
+    // Snapshot rows hold every table column; live pages hold the projected ones.
+    const bool full_rows = bind.is_snapshot && bind.snapshot_rows != nullptr;
     if (!col_ids.empty()) {
         int data_idx = 0;
         for (auto cid : col_ids) {
@@ -337,7 +339,7 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
             } else {
                 gstate->column_types.push_back(LogicalType::VARCHAR);
             }
-            gstate->data_col_map.push_back(data_idx++);
+            gstate->data_col_map.push_back(full_rows ? static_cast<int>(cid) : data_idx++);
         }
     }
 
@@ -405,11 +407,16 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
         // Submit query, poll until done, fetch only the first page.
         const TableFilterSet *filters = input.filters.get();
 
-        // Build full column name list for correct WHERE clause column name resolution.
-        std::vector<std::string> all_column_names;
-        all_column_names.reserve(all_cols.size());
-        for (const auto &col : all_cols) {
-            all_column_names.push_back(col.name);
+        // Filter keys are positions in column_ids, not table column positions.
+        std::vector<std::string> filter_column_names;
+        filter_column_names.reserve(col_ids.empty() ? all_cols.size() : col_ids.size());
+        if (col_ids.empty()) {
+            for (const auto &col : all_cols) {
+                filter_column_names.push_back(col.name);
+            }
+        }
+        for (auto cid : col_ids) {
+            filter_column_names.push_back(cid < all_cols.size() ? all_cols[cid].name : std::string());
         }
 
         // Build SQL (no LIMIT — DuckDB stops calling scan when it has enough rows)
@@ -418,7 +425,7 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
             projected_names,
             filters,
             -1,
-            all_column_names
+            filter_column_names
         );
 
         // Create a persistent QueryServiceClient for streaming.
