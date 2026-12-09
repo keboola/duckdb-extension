@@ -290,3 +290,28 @@ def test_snapshot_reads_the_named_columns(kbc_snapshot, fake_api, query, expecte
     table = f'{SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}'
     assert kbc_snapshot.execute(query.format(t=table)).fetchall() == expected
     assert fake_api.queries == []
+
+
+NULL_CHECKS = "SELECT id, name IS NULL, name IS NOT NULL FROM {t} ORDER BY id"
+NULL_CHECKS_EXPECTED = [("1", False, True), ("2", False, True), ("3", True, False)]
+
+
+def test_live_null_checks_see_the_scanned_rows(kbc_offline, fake_api):
+    # The fake serves whole rows; this projection (id, name) is their prefix.
+    fake_api.rows = SNAPSHOT_ROWS
+    try:
+        assert kbc_offline.execute(NULL_CHECKS.format(t=_table())).fetchall() == NULL_CHECKS_EXPECTED
+    finally:
+        fake_api.rows = []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (NULL_CHECKS, NULL_CHECKS_EXPECTED),
+        ("SELECT count(name), count(*) FROM {t}", [(2, 3)]),
+    ],
+)
+def test_snapshot_null_checks_see_the_scanned_rows(kbc_snapshot, query, expected):
+    table = f'{SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}'
+    assert kbc_snapshot.execute(query.format(t=table)).fetchall() == expected

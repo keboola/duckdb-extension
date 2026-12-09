@@ -117,12 +117,12 @@ SourceResultType KeboolaDelete::GetDataInternal(ExecutionContext & /*context*/,
     // When the Storage API does not return a row count (-1), return no rows so
     // that callers see NULL from fetchone() rather than an incorrect 0 count.
     if (gstate.delete_count < 0) {
-        chunk.SetCardinality(0);
+        chunk.SetChildCardinality(0);
         source_state.finished = true;
         return SourceResultType::FINISHED;
     }
 
-    chunk.SetCardinality(1);
+    chunk.SetChildCardinality(1);
     chunk.SetValue(0, 0, Value::BIGINT(gstate.delete_count));
 
     source_state.finished = true;

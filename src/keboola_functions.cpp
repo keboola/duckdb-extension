@@ -182,7 +182,7 @@ static void KeboolaTablesScan(ClientContext & /*context*/, TableFunctionInput &d
         count++;
     }
 
-    output.SetCardinality(count);
+    output.SetChildCardinality(count);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,13 +323,13 @@ static void KeboolaPullScan(ClientContext & /*context*/, TableFunctionInput &dat
     auto &state = data_p.global_state->Cast<KeboolaPullState>();
 
     if (state.done) {
-        output.SetCardinality(0);
+        output.SetChildCardinality(0);
         return;
     }
 
     KEBOOLA_FLAT_DATA(string_t, output.data[0])[0] =
         StringVector::AddString(output.data[0], bind.status_msg);
-    output.SetCardinality(1);
+    output.SetChildCardinality(1);
     state.done = true;
 }
 

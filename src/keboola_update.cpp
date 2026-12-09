@@ -369,7 +369,7 @@ SourceResultType KeboolaUpdate::GetDataInternal(ExecutionContext & /*context*/,
 
     auto &gstate = sink_state->Cast<KeboolaUpdateGlobalState>();
 
-    chunk.SetCardinality(1);
+    chunk.SetChildCardinality(1);
     chunk.SetValue(0, 0, Value::BIGINT(gstate.update_count));
 
     source_state.finished = true;

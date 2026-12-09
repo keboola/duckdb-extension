@@ -150,7 +150,7 @@ SourceResultType KeboolaInsert::GetDataInternal(ExecutionContext & /*context*/,
     // Retrieve the insert count from the sink state
     auto &gstate = sink_state->Cast<KeboolaInsertGlobalState>();
 
-    chunk.SetCardinality(1);
+    chunk.SetChildCardinality(1);
     chunk.SetValue(0, 0, Value::BIGINT(gstate.insert_count));
 
     source_state.finished = true;

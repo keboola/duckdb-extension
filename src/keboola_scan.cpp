@@ -528,7 +528,7 @@ static void KeboolaScanFunction(ClientContext & /*context*/,
     auto &gstate = data_p.global_state->Cast<KeboolaScanGlobalState>();
 
     if (gstate.done) {
-        output.SetCardinality(0);
+        output.SetChildCardinality(0);
         return;
     }
 
@@ -604,7 +604,7 @@ static void KeboolaScanFunction(ClientContext & /*context*/,
         count++;
     }
 
-    output.SetCardinality(count);
+    output.SetChildCardinality(count);
 }
 
 // ---------------------------------------------------------------------------
