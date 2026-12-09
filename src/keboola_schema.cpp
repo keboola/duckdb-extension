@@ -433,7 +433,8 @@ optional_ptr<CatalogEntry> KeboolaSchemaEntry::CreateTable(
 
 void KeboolaSchemaEntry::DropEntry(ClientContext & /*context*/, DropInfo &info) {
     if (info.type == CatalogType::TABLE_ENTRY) {
-        std::string lower_name = StringUtil::Lower(info.name);
+        const std::string &table_name = info.GetQualifiedName().Name().GetIdentifierName();
+        std::string lower_name = StringUtil::Lower(table_name);
         std::string table_id;
         {
             std::lock_guard<std::mutex> guard(tables_mutex_);
@@ -443,7 +444,7 @@ void KeboolaSchemaEntry::DropEntry(ClientContext & /*context*/, DropInfo &info) 
                     return; // IF EXISTS — silently do nothing
                 }
                 throw CatalogException("Table with name \"%s\" not found in schema \"%s\"",
-                                       info.name, bucket_.id);
+                                       table_name, bucket_.id);
             }
             // The full table ID (e.g. "in.c-crm.contacts")
             table_id = it->second->GetKeboolaTableInfo().id;

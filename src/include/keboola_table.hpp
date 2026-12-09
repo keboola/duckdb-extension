@@ -24,6 +24,8 @@ public:
     TableFunction GetScanFunction(ClientContext &context,
                                   unique_ptr<FunctionData> &bind_data) override;
 
+    const ColumnList &GetColumns() const override { return columns_; }
+
     TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
     unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
@@ -66,6 +68,7 @@ public:
     }
 
 private:
+    ColumnList columns_;
     KeboolaTableInfo table_info_;
     std::shared_ptr<KeboolaConnection> connection_;
 

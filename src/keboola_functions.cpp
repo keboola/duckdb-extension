@@ -36,7 +36,7 @@ namespace duckdb {
 
 static KeboolaCatalog &GetKeboolaCatalog(ClientContext &context, const std::string &db_name) {
     auto &db_manager = DatabaseManager::Get(context);
-    auto attached    = db_manager.GetDatabase(context, db_name);
+    auto attached    = db_manager.GetDatabase(context, Identifier(db_name));
     if (!attached) {
         throw BinderException("Database \"%s\" is not attached", db_name);
     }
@@ -104,7 +104,7 @@ struct KeboolaTablesState : public GlobalTableFunctionState {
 static unique_ptr<FunctionData> KeboolaTablesBindFn(ClientContext &context,
                                                     TableFunctionBindInput &input,
                                                     vector<LogicalType> &return_types,
-                                                    vector<string> &names) {
+                                                    vector<Identifier> &names) {
     return_types = {
         LogicalType::VARCHAR,  // schema_name
         LogicalType::VARCHAR,  // table_name
@@ -220,7 +220,7 @@ struct KeboolaPullState : public GlobalTableFunctionState {
 static unique_ptr<FunctionData> KeboolaPullBindFn(ClientContext &context,
                                                    TableFunctionBindInput &input,
                                                    vector<LogicalType> &return_types,
-                                                   vector<string> &names) {
+                                                   vector<Identifier> &names) {
     return_types = {LogicalType::VARCHAR};
     names        = {"status"};
 
@@ -360,8 +360,9 @@ void RegisterKeboolaFunctions(ExtensionLoader &loader) {
                              KeboolaPullScan,
                              KeboolaPullBindFn);
     pull_func.init_global = KeboolaPullInitGlobal;
-    pull_func.named_parameters["filter"] = LogicalType::VARCHAR;
-    pull_func.named_parameters["changed_since"] = LogicalType::VARCHAR;
+    pull_func.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+        options.Add("filter", LogicalType::VARCHAR).Add("changed_since", LogicalType::VARCHAR);
+    });
     loader.RegisterFunction(pull_func);
 }
 

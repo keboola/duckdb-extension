@@ -16,6 +16,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/duckdb/third_party/httplib)
 if(NOT EMSCRIPTEN)
     find_package(OpenSSL REQUIRED)
     add_compile_definitions(CPPHTTPLIB_OPENSSL_SUPPORT)
+    # DuckDB 2.0's bundled httplib reads the macOS keychain by default; keep OpenSSL's trust store only
+    add_compile_definitions(CPPHTTPLIB_DISABLE_MACOSX_AUTOMATIC_ROOT_CERTIFICATES)
 endif()
 
 set(EXTENSION_SOURCES
