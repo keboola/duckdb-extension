@@ -8,7 +8,9 @@ turn into without credentials:
 - SELECT: comparison and range filters reach the WHERE clause of the submitted
   SQL under the column they filter; a filter DuckDB keeps for itself leaves the
   WHERE clause out;
-- DELETE: `=`, `!=` and IN become one Storage API `whereFilters` entry.
+- DELETE: `=`, `!=` and IN become one Storage API `whereFilters` entry;
+- SNAPSHOT: a projection and a filter read the column they name from the
+  locally held rows.
 """
 
 import json
@@ -45,6 +47,12 @@ TABLE_V2 = {
 }
 BUCKETS = [{"id": BUCKET_ID, "name": "c-crm", "stage": "in", "description": "",
             "isLinkedBucket": False, "backendPath": ["DB", BUCKET_ID]}]
+
+
+SNAPSHOT_ATTACH_NAME = "kbc_pushdown_snapshot"
+TIMESTAMP = "2026-01-01 00:00:00"
+# id, name, score, _timestamp
+SNAPSHOT_ROWS = [["1", "Alice", "5", TIMESTAMP], ["2", "Bob", "7", TIMESTAMP], ["3", None, "9", TIMESTAMP]]
 
 
 class FakeApi(BaseHTTPRequestHandler):
@@ -84,7 +92,9 @@ class FakeApi(BaseHTTPRequestHandler):
         elif path == "/v2/storage/jobs/77":
             self._send(200, {"id": 77, "status": "success", "results": {"deletedRowsCount": 1}})
         elif path.endswith("/results"):
-            self._send(200, {"columns": [], "numberOfRows": 0, "data": []})
+            rows = self.server.rows
+            first_page = "offset=0" in urlsplit(self.path).query
+            self._send(200, {"columns": [], "numberOfRows": len(rows), "data": rows if first_page else []})
         elif path.startswith("/api/v1/queries/"):
             self._send(200, {"status": "completed", "statements": [{"id": "s1"}]})
         else:
@@ -118,6 +128,7 @@ def fake_api():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeApi)
     server.queries = []
     server.deletes = []
+    server.rows = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -234,3 +245,48 @@ def test_delete_without_where_is_refused(kbc_offline, fake_api):
     with pytest.raises(Exception, match="without a WHERE clause"):
         kbc_offline.execute(f"DELETE FROM {_table()}")
     assert fake_api.deletes == []
+
+
+@pytest.fixture(scope="module")
+def kbc_snapshot(duckdb_con, fake_api):
+    host, port = fake_api.server_address[:2]
+    fake_api.rows = SNAPSHOT_ROWS
+    try:
+        duckdb_con.execute(
+            f"ATTACH '' AS {SNAPSHOT_ATTACH_NAME} "
+            f"(TYPE keboola, TOKEN 'offline-token', URL 'http://{host}:{port}', SNAPSHOT)"
+        )
+        # The table is pulled on its first scan.
+        duckdb_con.execute(f'SELECT * FROM {SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}').fetchall()
+    finally:
+        fake_api.rows = []
+    try:
+        yield duckdb_con
+    finally:
+        try:
+            duckdb_con.execute(f"DETACH {SNAPSHOT_ATTACH_NAME};")
+        except Exception:
+            pass  # already detached or connection closed
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT id, name, score FROM {t} ORDER BY id", [("1", "Alice", 5), ("2", "Bob", 7), ("3", None, 9)]),
+        ("SELECT name FROM {t} ORDER BY id", [("Alice",), ("Bob",), (None,)]),
+        ("SELECT score FROM {t} ORDER BY id", [(5,), (7,), (9,)]),
+        ("SELECT score, id FROM {t} ORDER BY id", [(5, "1"), (7, "2"), (9, "3")]),
+        ("SELECT id FROM {t} WHERE name = 'Bob'", [("2",)]),
+        ("SELECT name FROM {t} WHERE score > 5 ORDER BY id", [("Bob",), (None,)]),
+        ("SELECT id, name FROM {t} WHERE name = 'Bob'", [("2", "Bob")]),
+        ("SELECT id FROM {t} WHERE name IS NULL", [("3",)]),
+        ("SELECT count(*) FROM {t} WHERE score = 7", [(1,)]),
+        ("SELECT count(*) FROM {t} WHERE name = 'Alice'", [(1,)]),
+        ("SELECT count(*) FROM {t}", [(3,)]),
+    ],
+)
+def test_snapshot_reads_the_named_columns(kbc_snapshot, fake_api, query, expected):
+    fake_api.queries.clear()
+    table = f'{SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}'
+    assert kbc_snapshot.execute(query.format(t=table)).fetchall() == expected
+    assert fake_api.queries == []

@@ -336,6 +336,8 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
     // Build output column map: maps output col index → data col index (or -1 = row-id).
     // This lets the scan function output the correct row index for virtual row-id columns
     // rather than trying to cast actual row data to BIGINT.
+    // Snapshot rows hold every table column; live pages hold the projected ones.
+    const bool full_rows = bind.is_snapshot && bind.snapshot_rows != nullptr;
     if (!col_ids.empty()) {
         int data_idx = 0;
         for (auto cid : col_ids) {
@@ -350,7 +352,7 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
             } else {
                 gstate->column_types.push_back(LogicalType::VARCHAR);
             }
-            gstate->data_col_map.push_back(data_idx++);
+            gstate->data_col_map.push_back(full_rows ? static_cast<int>(cid) : data_idx++);
         }
     }
 
