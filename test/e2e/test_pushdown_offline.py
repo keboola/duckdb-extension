@@ -315,3 +315,33 @@ def test_live_null_checks_see_the_scanned_rows(kbc_offline, fake_api):
 def test_snapshot_null_checks_see_the_scanned_rows(kbc_snapshot, query, expected):
     table = f'{SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}'
     assert kbc_snapshot.execute(query.format(t=table)).fetchall() == expected
+
+
+@pytest.mark.parametrize(
+    ("where", "expected_ids"),
+    [
+        ("score >= 5 AND score < 9", ["1", "2"]),
+        ("score BETWEEN 6 AND 8", ["2"]),
+        ("score > 5 AND score <> 9", ["2"]),
+        ("score IN (5, 9)", ["1", "3"]),
+        ("score NOT IN (5, 9)", ["2"]),
+        ("score = 5 OR score = 9", ["1", "3"]),
+        ("score < 6 OR score > 8", ["1", "3"]),
+        ("name IN ('Bob', 'Zed')", ["2"]),
+        ("name = 'Bob' OR name IS NULL", ["2", "3"]),
+        ("name LIKE 'A%'", ["1"]),
+        ("name ILIKE 'al%'", ["1"]),
+        ("name IS NOT NULL AND name <> 'Bob'", ["1"]),
+        ("score > 5 AND name IS NOT NULL", ["2"]),
+        ("name = id", []),
+        ("score + 1 = 8", ["2"]),
+        ("upper(name) = 'BOB'", ["2"]),
+        ("NOT (score = 7)", ["1", "3"]),
+        ("name IS DISTINCT FROM 'Bob'", ["1", "3"]),
+    ],
+)
+def test_snapshot_applies_every_where_shape(kbc_snapshot, where, expected_ids):
+    table = f'{SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}'
+    rows = kbc_snapshot.execute(f"SELECT id FROM {table} WHERE {where} ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == expected_ids
+
