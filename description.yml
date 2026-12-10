@@ -11,7 +11,7 @@ extension:
 
 repo:
   github: keboola/duckdb-extension
-  ref: f559d91902a8df0b940e708c0795a67c22049c0d
+  ref: ffdf48344896f19cbc338fd0b1d1ff86978e6581
 
 docs:
   hello_world: |
