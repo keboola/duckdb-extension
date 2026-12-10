@@ -45,6 +45,26 @@ TABLE_V2 = {
         ],
     },
 }
+PRICES = "prices"
+PRICES_V2 = {
+    "id": f"{BUCKET_ID}.{PRICES}",
+    "bucketId": BUCKET_ID,
+    "name": PRICES,
+    "isTyped": True,
+    "primaryKey": ["id"],
+    "columns": ["id", "price", "raw"],
+    "description": "",
+    "definition": {
+        "description": "",
+        "primaryKeysNames": ["id"],
+        "columns": [
+            {"name": "id", "basetype": "STRING", "definition": {"type": "VARCHAR", "nullable": False}},
+            {"name": "price", "basetype": "NUMERIC",
+             "definition": {"type": "NUMBER", "length": "10,2", "nullable": True}},
+            {"name": "raw", "basetype": "STRING", "definition": {"type": "BINARY", "nullable": True}},
+        ],
+    },
+}
 BUCKETS = [{"id": BUCKET_ID, "name": "c-crm", "stage": "in", "description": "",
             "isLinkedBucket": False, "backendPath": ["DB", BUCKET_ID]}]
 
@@ -53,6 +73,8 @@ SNAPSHOT_ATTACH_NAME = "kbc_pushdown_snapshot"
 TIMESTAMP = "2026-01-01 00:00:00"
 # id, name, score, _timestamp
 SNAPSHOT_ROWS = [["1", "Alice", "5", TIMESTAMP], ["2", "Bob", "7", TIMESTAMP], ["3", None, "9", TIMESTAMP]]
+# id, price, raw, _timestamp
+PRICE_ROWS = [["1", "4.50", "ab", TIMESTAMP], ["2", "5.25", "cd", TIMESTAMP], ["3", None, None, TIMESTAMP]]
 
 
 class FakeApi(BaseHTTPRequestHandler):
@@ -88,7 +110,7 @@ class FakeApi(BaseHTTPRequestHandler):
         elif path == "/v2/storage/buckets":
             self._send(200, BUCKETS)
         elif path == "/v2/storage/branch/default/table-list":
-            self._send(200, {"data": [TABLE_V2], "meta": {"limit": 200}, "links": {"next": None}})
+            self._send(200, {"data": [TABLE_V2, PRICES_V2], "meta": {"limit": 200}, "links": {"next": None}})
         elif path == "/v2/storage/jobs/77":
             self._send(200, {"id": 77, "status": "success", "results": {"deletedRowsCount": 1}})
         elif path.endswith("/results"):
@@ -258,6 +280,8 @@ def kbc_snapshot(duckdb_con, fake_api):
         )
         # The table is pulled on its first scan.
         duckdb_con.execute(f'SELECT * FROM {SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{TABLE}').fetchall()
+        fake_api.rows = PRICE_ROWS
+        duckdb_con.execute(f'SELECT * FROM {SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{PRICES}').fetchall()
     finally:
         fake_api.rows = []
     try:
@@ -345,3 +369,19 @@ def test_snapshot_applies_every_where_shape(kbc_snapshot, where, expected_ids):
     rows = kbc_snapshot.execute(f"SELECT id FROM {table} WHERE {where} ORDER BY id").fetchall()
     assert [r[0] for r in rows] == expected_ids
 
+
+@pytest.mark.parametrize(
+    ("where", "expected_ids"),
+    [
+        ("price > 5", ["2"]),
+        ("price = 4.5", ["1"]),
+        ("price >= 4.5 AND price < 5", ["1"]),
+        ("price IS NULL", ["3"]),
+        ("raw = 'ab'::BLOB", ["1"]),
+        ("raw >= 'b'::BLOB AND raw < 'd'::BLOB", ["2"]),
+    ],
+)
+def test_snapshot_filters_decimal_and_blob_columns(kbc_snapshot, where, expected_ids):
+    table = f'{SNAPSHOT_ATTACH_NAME}."{BUCKET_ID}".{PRICES}'
+    rows = kbc_snapshot.execute(f"SELECT id FROM {table} WHERE {where} ORDER BY id").fetchall()
+    assert [r[0] for r in rows] == expected_ids

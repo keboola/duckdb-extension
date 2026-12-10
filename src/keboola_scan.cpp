@@ -12,6 +12,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -171,6 +172,7 @@ static Value StringToValue(const string &str, const LogicalType &type) {
 // DuckDB does not re-check a pushed filter, so every non-optional one is evaluated here.
 struct SnapshotFilter {
     int data_col;
+    LogicalType scan_type;
     LogicalType type;
     const ExpressionFilter *filter;
     unique_ptr<Expression> expr;
@@ -189,6 +191,19 @@ static unique_ptr<Expression> UnwrapOptionalFilters(const Expression &expr) {
     ExpressionIterator::EnumerateChildren(
         *result, [&](unique_ptr<Expression> &child) { child = UnwrapOptionalFilters(*child); });
     return result;
+}
+
+// The filter is bound to the catalog column type, which the scan's own type mapping can differ from.
+static bool FindColumnType(const Expression &expr, LogicalType &type) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        type = expr.GetReturnType();
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        found = found || FindColumnType(child, type);
+    });
+    return found;
 }
 
 // Apply all pushed-down filters from `filters` to the snapshot rows, returning
@@ -221,9 +236,11 @@ static std::vector<idx_t> FilterSnapshotRows(
         }
         SnapshotFilter sf;
         sf.data_col = dc;
-        sf.type = (filter_col < col_types.size()) ? col_types[filter_col] : LogicalType::VARCHAR;
+        sf.scan_type = (filter_col < col_types.size()) ? col_types[filter_col] : LogicalType::VARCHAR;
+        sf.type = sf.scan_type;
         sf.filter = &ef;
         sf.expr = UnwrapOptionalFilters(*ef.expr);
+        FindColumnType(*sf.expr, sf.type);
         sf.executor = make_uniq<ExpressionExecutor>(context, *sf.expr);
         prepared.push_back(std::move(sf));
     }
@@ -239,7 +256,11 @@ static std::vector<idx_t> FilterSnapshotRows(
         for (auto &sf : prepared) {
             auto dc = static_cast<idx_t>(sf.data_col);
             bool is_null = dc >= row.size() || (row_nulls && dc < row_nulls->size() && (*row_nulls)[dc]);
-            Value row_val = is_null ? Value(sf.type) : StringToValue(row[dc], sf.type);
+            Value row_val = is_null ? Value(sf.type) : StringToValue(row[dc], sf.scan_type);
+            if (row_val.type() != sf.type) {
+                auto cast = row_val.DefaultTryCastAs(sf.type);
+                row_val = cast ? std::move(*cast) : Value(sf.type);
+            }
             if (!sf.filter->EvaluateWithConstant(*sf.executor, row_val)) {
                 passes = false;
                 break;
