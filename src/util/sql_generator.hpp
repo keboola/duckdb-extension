@@ -39,16 +39,15 @@ public:
     //! @param columns           Projected column names. If empty, SELECT *.
     //! @param filters           Pushed-down filters (may be null).
     //! @param limit             Row limit (-1 = no limit).
-    //! @param all_column_names  Full table column list indexed by table column
-    //!                          position, used for WHERE clause column name
-    //!                          resolution.  If empty, falls back to `columns`
-    //!                          (only correct when all columns are projected).
+    //! @param filter_column_names  Column name per filter key (a position in the
+    //!                          scan's column_ids); an empty name skips the filter.
+    //!                          If empty, falls back to `columns`.
     static std::string BuildSelectSql(
         const KeboolaTableInfo &table,
         const std::vector<std::string> &columns,
         const TableFilterSet *filters,
         int64_t limit = -1,
-        const std::vector<std::string> &all_column_names = {});
+        const std::vector<std::string> &filter_column_names = {});
 
     //! Build the Snowflake-qualified FROM-clause reference for a table.
     //!

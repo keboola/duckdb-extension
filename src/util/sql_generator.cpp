@@ -246,7 +246,7 @@ std::string KeboolaSqlGenerator::BuildSelectSql(
         const std::vector<std::string> &columns,
         const TableFilterSet *filters,
         int64_t limit,
-        const std::vector<std::string> &all_column_names) {
+        const std::vector<std::string> &filter_column_names) {
 
     std::ostringstream sql;
 
@@ -264,21 +264,18 @@ std::string KeboolaSqlGenerator::BuildSelectSql(
     sql << " FROM " << SnowflakeQualifiedRef(table);
 
     // WHERE clause from pushed-down filters.
-    // Filter column indices are table-level positions (not projected positions).
-    // Use all_column_names (full table column list) for name lookup when available;
-    // fall back to columns (projected list) only when all columns are projected.
     // DuckDB main (KEBOOLA_DUCKDB_NEW_FILTER_API=1): filters map is private;
     //   iterate via begin()/end() — entry.GetIndex() returns ProjectionIndex, entry.Filter() returns TableFilter&
     // DuckDB v1.5.0 (KEBOOLA_DUCKDB_NEW_FILTER_API=0): filters map is public as map<idx_t, unique_ptr<TableFilter>>
     const std::vector<std::string> &filter_cols =
-        all_column_names.empty() ? columns : all_column_names;
+        filter_column_names.empty() ? columns : filter_column_names;
 #if KEBOOLA_DUCKDB_NEW_FILTER_API
     if (filters && filters->HasFilters()) {
         std::vector<std::string> conditions;
         for (const auto &entry : *filters) {
             idx_t col_idx = entry.GetIndex().GetIndexUnsafe();
             const TableFilter &tf = entry.Filter();
-            if (filter_cols.empty() || col_idx >= filter_cols.size()) continue;
+            if (col_idx >= filter_cols.size() || filter_cols[col_idx].empty()) continue;
             std::string cond = FilterToSql(filter_cols[col_idx], tf);
             if (!cond.empty()) conditions.push_back(cond);
         }
@@ -296,7 +293,7 @@ std::string KeboolaSqlGenerator::BuildSelectSql(
         for (const auto &kv : filters->filters) {
             idx_t col_idx = kv.first;
             const TableFilter &tf = *kv.second;
-            if (filter_cols.empty() || col_idx >= filter_cols.size()) continue;
+            if (col_idx >= filter_cols.size() || filter_cols[col_idx].empty()) continue;
             std::string cond = FilterToSql(filter_cols[col_idx], tf);
             if (!cond.empty()) conditions.push_back(cond);
         }
