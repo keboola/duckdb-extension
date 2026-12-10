@@ -14,6 +14,7 @@
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 #include <string>
@@ -170,6 +171,19 @@ static Value StringToValue(const string &str, const LogicalType &type) {
 
 // Evaluate a single TableFilter against a cell value.
 // Returns true if the cell passes the filter, false if it should be excluded.
+// The filter is bound to the catalog column type, which the scan's own type mapping can differ from.
+static bool FindColumnType(const Expression &expr, LogicalType &type) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        type = expr.return_type;
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        found = found || FindColumnType(child, type);
+    });
+    return found;
+}
+
 static bool EvaluateTableFilter(ClientContext &context,
                                   const TableFilter &filter,
                                   bool is_null,
@@ -247,8 +261,15 @@ static bool EvaluateTableFilter(ClientContext &context,
         }
         case TableFilterType::EXPRESSION_FILTER: {
             const auto &ef = filter.Cast<ExpressionFilter>();
+            LogicalType filter_type = ltype;
+            FindColumnType(*ef.expr, filter_type);
+            Value row_val = is_null ? Value(filter_type) : StringToValue(cell, ltype);
+            if (row_val.type() != filter_type) {
+                Value casted;
+                row_val = row_val.DefaultTryCastAs(filter_type, casted, nullptr) ? casted : Value(filter_type);
+            }
             ExpressionExecutor executor(context, *ef.expr);
-            return ef.EvaluateWithConstant(executor, is_null ? Value(ltype) : StringToValue(cell, ltype));
+            return ef.EvaluateWithConstant(executor, row_val);
         }
         case TableFilterType::OPTIONAL_FILTER:
         case TableFilterType::DYNAMIC_FILTER:
