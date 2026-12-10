@@ -10,9 +10,11 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/planner/table_filter.hpp"
-#include "duckdb/planner/filter/constant_filter.hpp"
-#include "duckdb/planner/filter/null_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 #include <string>
@@ -167,66 +169,81 @@ static Value StringToValue(const string &str, const LogicalType &type) {
 // Filter evaluation for snapshot rows
 // ---------------------------------------------------------------------------
 
-// Evaluate a single TableFilter against a cell value.
-// Returns true if the cell passes the filter, false if it should be excluded.
-static bool EvaluateTableFilter(const TableFilter &filter,
-                                  bool is_null,
-                                  const std::string &cell,
-                                  const LogicalType &ltype) {
-    switch (filter.filter_type) {
-        case TableFilterType::IS_NULL:
-            return is_null;
-        case TableFilterType::IS_NOT_NULL:
-            return !is_null;
-        case TableFilterType::CONSTANT_COMPARISON: {
-            if (is_null) {
-                return false;  // NULL doesn't match any constant comparison
-            }
-            const auto &cf = filter.Cast<ConstantFilter>();
-            Value row_val = StringToValue(cell, ltype);
-            if (row_val.IsNull()) {
-                return false;
-            }
-            // Cast row value to the filter constant's type for comparison
-            Value casted;
-            try {
-                casted = row_val.DefaultCastAs(cf.constant.type());
-            } catch (const std::exception &) {
-                return false;
-            }
-            // ConstantFilter::Compare() was removed from DuckDB main; the
-            // class is now flagged as deprecated (kept only for serialization).
-            // Open-code the comparison using the public fields.
-            switch (cf.comparison_type) {
-                case ExpressionType::COMPARE_EQUAL:
-                    return casted == cf.constant;
-                case ExpressionType::COMPARE_NOTEQUAL:
-                    return casted != cf.constant;
-                case ExpressionType::COMPARE_LESSTHAN:
-                    return casted < cf.constant;
-                case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-                    return casted <= cf.constant;
-                case ExpressionType::COMPARE_GREATERTHAN:
-                    return casted > cf.constant;
-                case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-                    return casted >= cf.constant;
-                default:
-                    return true;  // Unknown comparison — pass through
-            }
+// DuckDB does not re-check a pushed filter, so every non-optional one is evaluated here.
+struct SnapshotFilter {
+    int data_col;
+    LogicalType scan_type;
+    LogicalType type;
+    const ExpressionFilter *filter;
+    unique_ptr<Expression> expr;
+    unique_ptr<ExpressionExecutor> executor;
+};
+
+static unique_ptr<Expression> UnwrapOptionalFilters(const Expression &expr) {
+    if (ExpressionFilter::IsOptionalExpression(expr)) {
+        auto child = ExpressionFilter::GetOptionalFilterChild(expr);
+        if (!child) {
+            return make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
         }
-        default:
-            return true;  // Unknown filter — pass through; DuckDB may re-check above
+        return UnwrapOptionalFilters(*child);
     }
+    auto result = expr.Copy();
+    ExpressionIterator::EnumerateChildren(
+        *result, [&](unique_ptr<Expression> &child) { child = UnwrapOptionalFilters(*child); });
+    return result;
+}
+
+// The filter is bound to the catalog column type, which the scan's own type mapping can differ from.
+static bool FindColumnType(const Expression &expr, LogicalType &type) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        type = expr.GetReturnType();
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        found = found || FindColumnType(child, type);
+    });
+    return found;
 }
 
 // Apply all pushed-down filters from `filters` to the snapshot rows, returning
 // a vector of indices of rows that pass all filters.
 static std::vector<idx_t> FilterSnapshotRows(
+    ClientContext &context,
     const TableFilterSet &filters,
     const std::vector<std::vector<std::string>> &rows,
     const std::vector<std::vector<bool>> &null_mask,
     const std::vector<int> &data_col_map,
     const std::vector<LogicalType> &col_types) {
+
+    std::vector<SnapshotFilter> prepared;
+    for (const auto &entry : filters) {
+        idx_t filter_col = entry.GetIndex().GetIndexUnsafe();
+        const TableFilter &tf = entry.Filter();
+        int dc = (filter_col < data_col_map.size()) ? data_col_map[filter_col]
+                                                    : static_cast<int>(filter_col);
+        // row-id virtual column, legacy filter type or optional filter: nothing to apply
+        if (dc < 0 || tf.filter_type != TableFilterType::EXPRESSION_FILTER ||
+            ExpressionFilter::IsRootOptionalFilter(tf)) {
+            continue;
+        }
+        const auto &ef = tf.Cast<ExpressionFilter>();
+        if (!ef.expr) {
+            continue;
+        }
+        if (!ef.column_indexes.empty()) {
+            throw NotImplementedException("Keboola snapshot scan: multi-column table filter is not supported");
+        }
+        SnapshotFilter sf;
+        sf.data_col = dc;
+        sf.scan_type = (filter_col < col_types.size()) ? col_types[filter_col] : LogicalType::VARCHAR;
+        sf.type = sf.scan_type;
+        sf.filter = &ef;
+        sf.expr = UnwrapOptionalFilters(*ef.expr);
+        FindColumnType(*sf.expr, sf.type);
+        sf.executor = make_uniq<ExpressionExecutor>(context, *sf.expr);
+        prepared.push_back(std::move(sf));
+    }
 
     std::vector<idx_t> result;
     result.reserve(rows.size());
@@ -236,37 +253,15 @@ static std::vector<idx_t> FilterSnapshotRows(
         const auto *row_nulls = (row_idx < null_mask.size()) ? &null_mask[row_idx] : nullptr;
 
         bool passes = true;
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
-        for (const auto &entry : filters) {
-            idx_t filter_col = entry.GetIndex().GetIndexUnsafe();
-            const TableFilter &tf = entry.Filter();
-#else
-        for (const auto &flt_kv : filters.filters) {
-            idx_t filter_col = flt_kv.first;
-            const TableFilter &tf = *flt_kv.second;
-#endif
-
-            int dc = (filter_col < data_col_map.size()) ? data_col_map[filter_col]
-                                                        : static_cast<int>(filter_col);
-            if (dc < 0) {
-                // row-id virtual column — skip filter (row-ids always non-null)
-                continue;
+        for (auto &sf : prepared) {
+            auto dc = static_cast<idx_t>(sf.data_col);
+            bool is_null = dc >= row.size() || (row_nulls && dc < row_nulls->size() && (*row_nulls)[dc]);
+            Value row_val = is_null ? Value(sf.type) : StringToValue(row[dc], sf.scan_type);
+            if (row_val.type() != sf.type) {
+                auto cast = row_val.DefaultTryCastAs(sf.type);
+                row_val = cast ? std::move(*cast) : Value(sf.type);
             }
-
-            bool is_null = false;
-            if (row_nulls && static_cast<idx_t>(dc) < row_nulls->size()) {
-                is_null = (*row_nulls)[static_cast<idx_t>(dc)];
-            }
-            if (static_cast<idx_t>(dc) >= row.size()) {
-                is_null = true;
-            }
-
-            const std::string &cell = is_null ? "" : row[static_cast<idx_t>(dc)];
-            const LogicalType &ltype = (filter_col < col_types.size())
-                                           ? col_types[filter_col]
-                                           : LogicalType::VARCHAR;
-
-            if (!EvaluateTableFilter(tf, is_null, cell, ltype)) {
+            if (!sf.filter->EvaluateWithConstant(*sf.executor, row_val)) {
                 passes = false;
                 break;
             }
@@ -292,7 +287,7 @@ static std::vector<idx_t> FilterSnapshotRows(
 static unique_ptr<FunctionData> KeboolaScanBind(ClientContext & /*context*/,
                                                   TableFunctionBindInput & /*input*/,
                                                   vector<LogicalType> & /*return_types*/,
-                                                  vector<string> & /*names*/) {
+                                                  vector<Identifier> & /*names*/) {
     // For Keboola catalog tables, GetScanFunction pre-populates bind_data and
     // DuckDB passes it directly to LogicalGet — this bind callback is never called
     // in the standard catalog table access path.
@@ -304,7 +299,7 @@ static unique_ptr<FunctionData> KeboolaScanBind(ClientContext & /*context*/,
 // InitGlobal function
 // ---------------------------------------------------------------------------
 
-static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext & /*context*/,
+static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext &context,
                                                                     TableFunctionInitInput &input) {
     // bind_data is const here (input.bind_data is optional_ptr<const FunctionData>)
     const auto &bind = input.bind_data->Cast<KeboolaScanBindData>();
@@ -323,6 +318,8 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
     // Build output column map: maps output col index → data col index (or -1 = row-id).
     // This lets the scan function output the correct row index for virtual row-id columns
     // rather than trying to cast actual row data to BIGINT.
+    // Snapshot rows hold every table column; live pages hold the projected ones.
+    const bool full_rows = bind.is_snapshot && bind.snapshot_rows != nullptr;
     if (!col_ids.empty()) {
         int data_idx = 0;
         for (auto cid : col_ids) {
@@ -337,7 +334,7 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
             } else {
                 gstate->column_types.push_back(LogicalType::VARCHAR);
             }
-            gstate->data_col_map.push_back(data_idx++);
+            gstate->data_col_map.push_back(full_rows ? static_cast<int>(cid) : data_idx++);
         }
     }
 
@@ -369,13 +366,9 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
                                                            : kEmptyMask;
         const TableFilterSet *filters = input.filters.get();
 
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
         if (filters && filters->HasFilters()) {
-#else
-        if (filters && !filters->filters.empty()) {
-#endif
             // Evaluate filters and collect passing row indices.
-            auto passing = FilterSnapshotRows(*filters, src_rows, src_mask,
+            auto passing = FilterSnapshotRows(context, *filters, src_rows, src_mask,
                                               gstate->data_col_map, gstate->column_types);
             gstate->page_rows.resize(passing.size());
             gstate->page_null_mask.resize(passing.size());
@@ -405,11 +398,16 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
         // Submit query, poll until done, fetch only the first page.
         const TableFilterSet *filters = input.filters.get();
 
-        // Build full column name list for correct WHERE clause column name resolution.
-        std::vector<std::string> all_column_names;
-        all_column_names.reserve(all_cols.size());
-        for (const auto &col : all_cols) {
-            all_column_names.push_back(col.name);
+        // Filter keys are positions in column_ids, not table column positions.
+        std::vector<std::string> filter_column_names;
+        filter_column_names.reserve(col_ids.empty() ? all_cols.size() : col_ids.size());
+        if (col_ids.empty()) {
+            for (const auto &col : all_cols) {
+                filter_column_names.push_back(col.name);
+            }
+        }
+        for (auto cid : col_ids) {
+            filter_column_names.push_back(cid < all_cols.size() ? all_cols[cid].name : std::string());
         }
 
         // Build SQL (no LIMIT — DuckDB stops calling scan when it has enough rows)
@@ -418,7 +416,7 @@ static unique_ptr<GlobalTableFunctionState> KeboolaScanInitGlobal(ClientContext 
             projected_names,
             filters,
             -1,
-            all_column_names
+            filter_column_names
         );
 
         // Create a persistent QueryServiceClient for streaming.
@@ -512,7 +510,7 @@ static void KeboolaScanFunction(ClientContext & /*context*/,
     auto &gstate = data_p.global_state->Cast<KeboolaScanGlobalState>();
 
     if (gstate.done) {
-        output.SetCardinality(0);
+        output.SetChildCardinality(0);
         return;
     }
 
@@ -588,23 +586,18 @@ static void KeboolaScanFunction(ClientContext & /*context*/,
         count++;
     }
 
-    output.SetCardinality(count);
+    output.SetChildCardinality(count);
 }
 
 // ---------------------------------------------------------------------------
 // KeboolaGetScanFunction
 // ---------------------------------------------------------------------------
 
-static BindInfo KeboolaScanGetBindInfo(const optional_ptr<FunctionData> bind_data) {
-    if (bind_data) {
-        const auto &d = bind_data->Cast<KeboolaScanBindData>();
-        if (d.table_entry) {
-            // BindInfo(TableCatalogEntry &) requires non-const; the entry is owned by
-            // the catalog and lives as long as the connection, so the cast is safe.
-            return BindInfo(const_cast<TableCatalogEntry &>(*d.table_entry));
-        }
+static optional_ptr<TableCatalogEntry> KeboolaScanGetTableEntry(optional_ptr<const FunctionData> bind_data) {
+    if (!bind_data) {
+        return nullptr;
     }
-    return BindInfo(ScanType::TABLE);
+    return bind_data->Cast<KeboolaScanBindData>().table_entry;
 }
 
 TableFunction KeboolaGetScanFunction() {
@@ -612,7 +605,7 @@ TableFunction KeboolaGetScanFunction() {
     func.init_global         = KeboolaScanInitGlobal;
     func.filter_pushdown     = true;
     func.projection_pushdown = true;
-    func.get_bind_info       = KeboolaScanGetBindInfo;
+    func.get_table_entry     = KeboolaScanGetTableEntry;
     return func;
 }
 

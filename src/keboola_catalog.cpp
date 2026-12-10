@@ -26,9 +26,8 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
-#include "duckdb/planner/filter/constant_filter.hpp"
-#include "duckdb/planner/filter/conjunction_filter.hpp"
-#include "duckdb/planner/filter/in_filter.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/filter/physical_filter.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
@@ -68,7 +67,7 @@ KeboolaCatalog::~KeboolaCatalog() {
 void KeboolaCatalog::BuildSchemas(std::vector<KeboolaBucketInfo> &buckets) {
     for (auto &bucket : buckets) {
         CreateSchemaInfo schema_info;
-        schema_info.schema   = bucket.id;
+        schema_info.SetSchema(Identifier(bucket.id));
         schema_info.internal = false;
 
         auto schema_entry = make_uniq<KeboolaSchemaEntry>(*this, schema_info,
@@ -128,7 +127,7 @@ void KeboolaCatalog::ScanSchemas(ClientContext & /*context*/,
 
 optional_ptr<CatalogEntry> KeboolaCatalog::CreateSchema(CatalogTransaction /*transaction*/,
                                                           CreateSchemaInfo &info) {
-    const std::string &schema_name = info.schema;
+    const std::string &schema_name = info.SchemaName().GetIdentifierName();
 
     // Handle IF NOT EXISTS
     auto existing = schemas_.find(schema_name);
@@ -162,7 +161,7 @@ optional_ptr<CatalogEntry> KeboolaCatalog::CreateSchema(CatalogTransaction /*tra
 
     // Build schema entry and store
     CreateSchemaInfo schema_info;
-    schema_info.schema   = bucket.id;
+    schema_info.SetSchema(Identifier(bucket.id));
     schema_info.internal = false;
 
     auto schema_entry = make_uniq<KeboolaSchemaEntry>(*this, schema_info, bucket, connection_);
@@ -173,7 +172,7 @@ optional_ptr<CatalogEntry> KeboolaCatalog::CreateSchema(CatalogTransaction /*tra
 }
 
 void KeboolaCatalog::DropSchema(ClientContext & /*context*/, DropInfo &info) {
-    const auto &schema_name = info.name;
+    const auto &schema_name = info.GetQualifiedName().Name().GetIdentifierName();
 
     auto it = schemas_.find(schema_name);
     if (it == schemas_.end()) {
@@ -231,29 +230,19 @@ PhysicalOperator &KeboolaCatalog::PlanInsert(ClientContext & /*context*/,
 static bool TryExtractStringConstant(const Expression &expr, std::string &out_value) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
         const auto &bce = expr.Cast<BoundConstantExpression>();
-        if (!bce.value.IsNull()) {
-            out_value = bce.value.ToString();
+        if (!bce.GetValue().IsNull()) {
+            out_value = bce.GetValue().ToString();
             return true;
         }
         return false;
     }
     // Unwrap CAST nodes (e.g. CAST('val' AS VARCHAR))
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        const auto &cast = expr.Cast<BoundCastExpression>();
-        return TryExtractStringConstant(*cast.child, out_value);
+    if (BoundCastExpression::IsCast(expr)) {
+        const auto &cast = expr.Cast<BoundFunctionExpression>();
+        return TryExtractStringConstant(BoundCastExpression::Child(cast), out_value);
     }
     return false;
 }
-
-// Helper: extract idx_t from column_index, compatible with both DuckDB v1.5.0 (idx_t)
-// and DuckDB main (ProjectionIndex struct with .index member).
-template<typename T>
-static typename std::enable_if<std::is_integral<T>::value, idx_t>::type
-GetColumnIdx(T v) { return static_cast<idx_t>(v); }
-
-template<typename T>
-static typename std::enable_if<!std::is_integral<T>::value, idx_t>::type
-GetColumnIdx(T v) { return static_cast<idx_t>(v.GetIndexUnsafe()); }
 
 //! Try to resolve the column name from a ColumnRef expression within a LogicalGet.
 static bool TryExtractColumnName(const Expression &expr,
@@ -261,19 +250,17 @@ static bool TryExtractColumnName(const Expression &expr,
                                   std::string &out_col_name) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
         const auto &cref = expr.Cast<BoundColumnRefExpression>();
-        // column_index is idx_t in DuckDB v1.5.0; ProjectionIndex (struct) in DuckDB main.
-        // Use SFINAE helpers (C++11 compatible) to dispatch without version macros.
-        idx_t col_idx = GetColumnIdx(cref.binding.column_index);
+        idx_t col_idx = cref.Binding().column_index.GetIndexUnsafe();
         // LogicalGet::names holds the projected column names
         if (col_idx < get.names.size()) {
-            out_col_name = get.names[col_idx];
+            out_col_name = keboola_compat::NameToString(get.names[col_idx]);
             return true;
         }
     }
     // Unwrap CAST
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        const auto &cast = expr.Cast<BoundCastExpression>();
-        return TryExtractColumnName(*cast.child, get, out_col_name);
+    if (BoundCastExpression::IsCast(expr)) {
+        const auto &cast = expr.Cast<BoundFunctionExpression>();
+        return TryExtractColumnName(BoundCastExpression::Child(cast), get, out_col_name);
     }
     return false;
 }
@@ -294,7 +281,7 @@ static bool TryExtractColumnNameFromScan(const Expression &expr,
                                           std::string &out_col_name) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
         const auto &cref = expr.Cast<BoundColumnRefExpression>();
-        idx_t col_idx = GetColumnIdx(cref.binding.column_index);
+        idx_t col_idx = cref.Binding().column_index.GetIndexUnsafe();
         if (col_idx < names.size()) {
             out_col_name = names[col_idx];
             return true;
@@ -304,7 +291,7 @@ static bool TryExtractColumnNameFromScan(const Expression &expr,
         // PhysicalFilter expressions use BoundReferenceExpression (DataChunk index).
         // Map through column_ids to get the schema-absolute index, then names[].
         const auto &bref = expr.Cast<BoundReferenceExpression>();
-        idx_t dc_idx = static_cast<idx_t>(bref.index);
+        idx_t dc_idx = bref.Index();
         if (dc_idx < column_ids.size()) {
             idx_t schema_idx = column_ids[dc_idx].GetPrimaryIndex();
             if (schema_idx < names.size()) {
@@ -313,9 +300,9 @@ static bool TryExtractColumnNameFromScan(const Expression &expr,
             }
         }
     }
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-        const auto &cast = expr.Cast<BoundCastExpression>();
-        return TryExtractColumnNameFromScan(*cast.child, names, column_ids, out_col_name);
+    if (BoundCastExpression::IsCast(expr)) {
+        const auto &cast = expr.Cast<BoundFunctionExpression>();
+        return TryExtractColumnNameFromScan(BoundCastExpression::Child(cast), names, column_ids, out_col_name);
     }
     return false;
 }
@@ -329,13 +316,13 @@ static KeboolaDeleteParams ParsePhysicalFilterExpression(const Expression &expr,
     KeboolaDeleteParams params;
 
     // Simple equality / inequality comparison: col = val or col != val
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
-        const auto &cmp = expr.Cast<BoundComparisonExpression>();
+    if (BoundComparisonExpression::IsComparison(expr)) {
+        const auto &cmp = expr.Cast<BoundFunctionExpression>();
         std::string col_name, val;
-        bool ok = (TryExtractColumnNameFromScan(*cmp.left, names, column_ids, col_name) &&
-                   TryExtractStringConstant(*cmp.right, val))
-               || (TryExtractStringConstant(*cmp.left, val) &&
-                   TryExtractColumnNameFromScan(*cmp.right, names, column_ids, col_name));
+        bool ok = (TryExtractColumnNameFromScan(BoundComparisonExpression::Left(cmp), names, column_ids, col_name) &&
+                   TryExtractStringConstant(BoundComparisonExpression::Right(cmp), val))
+               || (TryExtractStringConstant(BoundComparisonExpression::Left(cmp), val) &&
+                   TryExtractColumnNameFromScan(BoundComparisonExpression::Right(cmp), names, column_ids, col_name));
         if (!ok) {
             throw NotImplementedException(
                 "DELETE WHERE must compare a single column to a constant value "
@@ -361,21 +348,21 @@ static KeboolaDeleteParams ParsePhysicalFilterExpression(const Expression &expr,
     // IN expression: col IN (val1, val2, ...)
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
         const auto &op_expr = expr.Cast<BoundOperatorExpression>();
-        if (op_expr.GetExpressionType() == ExpressionType::COMPARE_IN && !op_expr.children.empty()) {
+        if (op_expr.GetExpressionType() == ExpressionType::COMPARE_IN && !op_expr.GetChildren().empty()) {
             std::string col_name;
-            if (!TryExtractColumnNameFromScan(*op_expr.children[0], names, column_ids, col_name)) {
+            if (!TryExtractColumnNameFromScan(*op_expr.GetChildren()[0], names, column_ids, col_name)) {
                 throw NotImplementedException(
                     "DELETE WHERE IN: left side must be a column reference. Got: %s",
                     expr.ToString());
             }
             params.where_column   = col_name;
             params.where_operator = "eq";
-            for (idx_t i = 1; i < op_expr.children.size(); i++) {
+            for (idx_t i = 1; i < op_expr.GetChildren().size(); i++) {
                 std::string v;
-                if (!TryExtractStringConstant(*op_expr.children[i], v)) {
+                if (!TryExtractStringConstant(*op_expr.GetChildren()[i], v)) {
                     throw NotImplementedException(
                         "DELETE WHERE IN: all values must be constants. Got: %s",
-                        op_expr.children[i]->ToString());
+                        op_expr.GetChildren()[i]->ToString());
                 }
                 params.where_values.push_back(std::move(v));
             }
@@ -389,13 +376,13 @@ static KeboolaDeleteParams ParsePhysicalFilterExpression(const Expression &expr,
         if (conj.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
             std::string col_name;
             std::vector<std::string> vals;
-            for (const auto &child : conj.children) {
-                if (child->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+            for (const auto &child : conj.GetChildren()) {
+                if (!BoundComparisonExpression::IsComparison(*child)) {
                     throw NotImplementedException(
                         "DELETE WHERE IN: OR children must be simple comparisons. Got: %s",
                         child->ToString());
                 }
-                const auto &cmp = child->Cast<BoundComparisonExpression>();
+                const auto &cmp = child->Cast<BoundFunctionExpression>();
                 if (cmp.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
                     cmp.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
                     throw NotImplementedException(
@@ -403,10 +390,10 @@ static KeboolaDeleteParams ParsePhysicalFilterExpression(const Expression &expr,
                         child->ToString());
                 }
                 std::string c, v;
-                bool ok = (TryExtractColumnNameFromScan(*cmp.left, names, column_ids, c) &&
-                           TryExtractStringConstant(*cmp.right, v))
-                       || (TryExtractStringConstant(*cmp.left, v) &&
-                           TryExtractColumnNameFromScan(*cmp.right, names, column_ids, c));
+                bool ok = (TryExtractColumnNameFromScan(BoundComparisonExpression::Left(cmp), names, column_ids, c) &&
+                           TryExtractStringConstant(BoundComparisonExpression::Right(cmp), v))
+                       || (TryExtractStringConstant(BoundComparisonExpression::Left(cmp), v) &&
+                           TryExtractColumnNameFromScan(BoundComparisonExpression::Right(cmp), names, column_ids, c));
                 if (!ok) {
                     throw NotImplementedException(
                         "DELETE WHERE IN: each OR branch must compare a column to a constant. Got: %s",
@@ -461,17 +448,17 @@ static KeboolaDeleteParams ParseFilterExpression(const Expression &expr,
                                                    const LogicalGet &get) {
     KeboolaDeleteParams params;
 
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
-        const auto &cmp = expr.Cast<BoundComparisonExpression>();
+    if (BoundComparisonExpression::IsComparison(expr)) {
+        const auto &cmp = expr.Cast<BoundFunctionExpression>();
 
         std::string col_name;
         std::string val;
 
         // Try col op const, then const op col
-        if (!( (TryExtractColumnName(*cmp.left, get, col_name) &&
-                TryExtractStringConstant(*cmp.right, val))
-             || (TryExtractStringConstant(*cmp.left, val) &&
-                 TryExtractColumnName(*cmp.right, get, col_name)) )) {
+        if (!( (TryExtractColumnName(BoundComparisonExpression::Left(cmp), get, col_name) &&
+                TryExtractStringConstant(BoundComparisonExpression::Right(cmp), val))
+             || (TryExtractStringConstant(BoundComparisonExpression::Left(cmp), val) &&
+                 TryExtractColumnName(BoundComparisonExpression::Right(cmp), get, col_name)) )) {
             throw NotImplementedException(
                 "DELETE WHERE must compare a single column to a constant value "
                 "(Storage API limitation). Got unsupported expression: %s",
@@ -505,12 +492,12 @@ static KeboolaDeleteParams ParseFilterExpression(const Expression &expr,
         const auto &op_expr = expr.Cast<BoundOperatorExpression>();
         if (op_expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
             // children[0] is the column, children[1..] are the IN values
-            if (op_expr.children.empty()) {
+            if (op_expr.GetChildren().empty()) {
                 throw NotImplementedException(
                     "DELETE WHERE IN expression has no children: %s", expr.ToString());
             }
             std::string col_name;
-            if (!TryExtractColumnName(*op_expr.children[0], get, col_name)) {
+            if (!TryExtractColumnName(*op_expr.GetChildren()[0], get, col_name)) {
                 throw NotImplementedException(
                     "DELETE WHERE IN: left side must be a column reference "
                     "(Storage API limitation). Got: %s",
@@ -519,13 +506,13 @@ static KeboolaDeleteParams ParseFilterExpression(const Expression &expr,
             params.where_column   = col_name;
             params.where_operator = "eq";
 
-            for (idx_t i = 1; i < op_expr.children.size(); i++) {
+            for (idx_t i = 1; i < op_expr.GetChildren().size(); i++) {
                 std::string val;
-                if (!TryExtractStringConstant(*op_expr.children[i], val)) {
+                if (!TryExtractStringConstant(*op_expr.GetChildren()[i], val)) {
                     throw NotImplementedException(
                         "DELETE WHERE IN: all values must be constants "
                         "(Storage API limitation). Got: %s",
-                        op_expr.children[i]->ToString());
+                        op_expr.GetChildren()[i]->ToString());
                 }
                 params.where_values.push_back(std::move(val));
             }
@@ -542,13 +529,13 @@ static KeboolaDeleteParams ParseFilterExpression(const Expression &expr,
             std::string col_name;
             std::vector<std::string> vals;
 
-            for (const auto &child : conj.children) {
-                if (child->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+            for (const auto &child : conj.GetChildren()) {
+                if (!BoundComparisonExpression::IsComparison(*child)) {
                     throw NotImplementedException(
                         "DELETE WHERE IN: OR conjunction children must be simple comparisons "
                         "(Storage API limitation). Got: %s", child->ToString());
                 }
-                const auto &cmp = child->Cast<BoundComparisonExpression>();
+                const auto &cmp = child->Cast<BoundFunctionExpression>();
                 if (cmp.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
                     cmp.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
                     throw NotImplementedException(
@@ -556,10 +543,10 @@ static KeboolaDeleteParams ParseFilterExpression(const Expression &expr,
                         "(Storage API limitation). Got: %s", child->ToString());
                 }
                 std::string c, v;
-                bool ok = (TryExtractColumnName(*cmp.left, get, c) &&
-                           TryExtractStringConstant(*cmp.right, v))
-                       || (TryExtractStringConstant(*cmp.left, v) &&
-                           TryExtractColumnName(*cmp.right, get, c));
+                bool ok = (TryExtractColumnName(BoundComparisonExpression::Left(cmp), get, c) &&
+                           TryExtractStringConstant(BoundComparisonExpression::Right(cmp), v))
+                       || (TryExtractStringConstant(BoundComparisonExpression::Left(cmp), v) &&
+                           TryExtractColumnName(BoundComparisonExpression::Right(cmp), get, c));
                 if (!ok) {
                     throw NotImplementedException(
                         "DELETE WHERE IN: each OR branch must compare a column to a constant "
@@ -594,49 +581,68 @@ static KeboolaDeleteParams TableFilterToDeleteParams(const std::string &col_name
     KeboolaDeleteParams params;
     params.where_column = col_name;
 
-    if (tf.filter_type == TableFilterType::CONSTANT_COMPARISON) {
-        const auto &cf = tf.Cast<ConstantFilter>();
-        params.where_values = {cf.constant.ToString()};
-        if (cf.comparison_type == ExpressionType::COMPARE_EQUAL ||
-            cf.comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+    const auto &expr = *ExpressionFilter::GetExpressionFilter(tf, "KeboolaCatalog::PlanDelete").expr;
+
+    if (BoundComparisonExpression::IsComparison(expr)) {
+        ExpressionType comparison_type;
+        auto constant = ExpressionFilter::TryGetColumnConstantComparison(
+            expr.Cast<BoundFunctionExpression>(), comparison_type);
+        if (constant) {
+            params.where_values = {constant->GetValue().ToString()};
+            if (comparison_type == ExpressionType::COMPARE_EQUAL ||
+                comparison_type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+                params.where_operator = "eq";
+            } else if (comparison_type == ExpressionType::COMPARE_NOTEQUAL ||
+                       comparison_type == ExpressionType::COMPARE_DISTINCT_FROM) {
+                params.where_operator = "ne";
+            } else {
+                throw NotImplementedException(
+                    "DELETE WHERE only supports = and != comparisons "
+                    "(Storage API limitation). Got comparison type: %s",
+                    ExpressionTypeToString(comparison_type));
+            }
+            return params;
+        }
+    }
+
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+        expr.GetExpressionType() == ExpressionType::COMPARE_IN) {
+        const auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+        if (!children.empty() && ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
             params.where_operator = "eq";
-        } else if (cf.comparison_type == ExpressionType::COMPARE_NOTEQUAL ||
-                   cf.comparison_type == ExpressionType::COMPARE_DISTINCT_FROM) {
-            params.where_operator = "ne";
-        } else {
-            throw NotImplementedException(
-                "DELETE WHERE only supports = and != comparisons "
-                "(Storage API limitation). Got comparison type: %s",
-                ExpressionTypeToString(cf.comparison_type));
+            for (idx_t i = 1; i < children.size(); i++) {
+                if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                    throw NotImplementedException(
+                        "DELETE WHERE IN: all values must be constants.");
+                }
+                params.where_values.push_back(
+                    children[i]->Cast<BoundConstantExpression>().GetValue().ToString());
+            }
+            return params;
         }
-        return params;
     }
 
-    if (tf.filter_type == TableFilterType::IN_FILTER) {
-        const auto &inf = tf.Cast<InFilter>();
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+        expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+        // IN ('a','b') is often pushed as an OR of equality comparisons
         params.where_operator = "eq";
-        for (const auto &v : inf.values) {
-            params.where_values.push_back(v.ToString());
-        }
-        return params;
-    }
-
-    if (tf.filter_type == TableFilterType::CONJUNCTION_OR) {
-        // IN ('a','b') is often pushed as ConjunctionOrFilter of ConstantFilter(EQUAL)
-        const auto &orf = tf.Cast<ConjunctionOrFilter>();
-        params.where_operator = "eq";
-        for (const auto &child : orf.child_filters) {
-            if (child->filter_type != TableFilterType::CONSTANT_COMPARISON) {
+        for (const auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+            ExpressionType comparison_type;
+            optional_ptr<const BoundConstantExpression> constant;
+            if (BoundComparisonExpression::IsComparison(*child)) {
+                constant = ExpressionFilter::TryGetColumnConstantComparison(
+                    child->Cast<BoundFunctionExpression>(), comparison_type);
+            }
+            if (!constant) {
                 throw NotImplementedException(
                     "DELETE WHERE IN: unsupported filter type in OR conjunction.");
             }
-            const auto &cf = child->Cast<ConstantFilter>();
-            if (cf.comparison_type != ExpressionType::COMPARE_EQUAL &&
-                cf.comparison_type != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+            if (comparison_type != ExpressionType::COMPARE_EQUAL &&
+                comparison_type != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
                 throw NotImplementedException(
                     "DELETE WHERE IN: OR children must be equality comparisons.");
             }
-            params.where_values.push_back(cf.constant.ToString());
+            params.where_values.push_back(constant->GetValue().ToString());
         }
         return params;
     }
@@ -657,18 +663,13 @@ static KeboolaDeleteParams TableFilterToDeleteParams(const std::string &col_name
 //! In the PhysicalTableScan the filter key is the RELATIVE index (position in column_ids),
 //! and column_ids[k].GetPrimaryIndex() gives the absolute schema column index into names[].
 static KeboolaDeleteParams ExtractDeleteParamsFromPhysicalScan(const PhysicalTableScan &scan) {
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
     if (!scan.table_filters || !scan.table_filters->HasFilters()) {
-#else
-    if (!scan.table_filters || scan.table_filters->filters.empty()) {
-#endif
         // No filters in the scan → plain DELETE (no WHERE clause)
         KeboolaDeleteParams params;
         params.allow_truncate = true;
         return params;
     }
 
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
     // Count filters via iterator to check if there is more than one
     {
         idx_t filter_count = 0;
@@ -682,22 +683,10 @@ static KeboolaDeleteParams ExtractDeleteParamsFromPhysicalScan(const PhysicalTab
                 "Combine values using IN, or run multiple DELETE statements.");
         }
     }
-    const auto &first_entry = *scan.table_filters->begin();
+    const auto first_it     = scan.table_filters->begin();
+    const auto &first_entry = *first_it;
     idx_t        rel_idx    = first_entry.GetIndex().GetIndexUnsafe();
     const TableFilter &tf   = first_entry.Filter();
-#else
-    const auto &tf_map = scan.table_filters->filters;
-
-    if (tf_map.size() > 1) {
-        throw NotImplementedException(
-            "DELETE WHERE with multiple predicates is not supported by the Storage API. "
-            "Combine values using IN, or run multiple DELETE statements.");
-    }
-
-    const auto &entry     = *tf_map.begin();
-    idx_t        rel_idx  = entry.first;   // relative index into scan.column_ids
-    const TableFilter &tf = *entry.second; // valid non-null pointer in the physical scan
-#endif
 
     // Map relative index → absolute column index → column name
     if (rel_idx >= scan.column_ids.size()) {
@@ -716,7 +705,7 @@ static KeboolaDeleteParams ExtractDeleteParamsFromPhysicalScan(const PhysicalTab
     // OptionalFilter is for zone-map pruning only — it is NOT a correctness filter.
     // The actual WHERE is in the PhysicalFilter expression on top of the scan.
     // Signal the caller to fall through and use PhysicalFilter instead.
-    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
+    if (ExpressionFilter::IsRootOptionalFilter(tf)) {
         KeboolaDeleteParams params;
         params.allow_truncate = true;
         return params;
@@ -791,11 +780,7 @@ PhysicalOperator &KeboolaCatalog::PlanDelete(ClientContext & /*context*/,
         if (plan.type == PhysicalOperatorType::TABLE_SCAN) {
             // Case A: check PhysicalTableScan's table_filters (moved from LogicalGet)
             auto &scan = plan.Cast<PhysicalTableScan>();
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
             if (scan.table_filters && scan.table_filters->HasFilters()) {
-#else
-            if (scan.table_filters && !scan.table_filters->filters.empty()) {
-#endif
                 params = ExtractDeleteParamsFromPhysicalScan(scan);
             }
         } else if (plan.type == PhysicalOperatorType::FILTER &&
@@ -866,11 +851,7 @@ PhysicalOperator &KeboolaCatalog::PlanUpdate(ClientContext & /*context*/,
     where_params.allow_truncate = true; // default: no WHERE
 
     if (scan_ptr) {
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
         if (scan_ptr->table_filters && scan_ptr->table_filters->HasFilters()) {
-#else
-        if (scan_ptr->table_filters && !scan_ptr->table_filters->filters.empty()) {
-#endif
             where_params = ExtractDeleteParamsFromPhysicalScan(*scan_ptr);
         }
     }
@@ -938,11 +919,11 @@ PhysicalOperator &KeboolaCatalog::PlanUpdate(ClientContext & /*context*/,
             const auto &expr = *(*proj_exprs)[i];
             if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
                 const auto &bce = expr.Cast<BoundConstantExpression>();
-                if (bce.value.IsNull()) {
+                if (bce.GetValue().IsNull()) {
                     sc.new_value = "";
                     sc.is_null   = true;
                 } else {
-                    sc.new_value = bce.value.ToString();
+                    sc.new_value = bce.GetValue().ToString();
                     sc.is_null   = false;
                 }
             } else {

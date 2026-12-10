@@ -22,6 +22,7 @@ KeboolaTableEntry::KeboolaTableEntry(Catalog &catalog, SchemaCatalogEntry &schem
                                      KeboolaTableInfo table_info,
                                      std::shared_ptr<KeboolaConnection> connection)
     : TableCatalogEntry(catalog, schema, info),
+      columns_(std::move(info.columns)),
       table_info_(std::move(table_info)),
       connection_(std::move(connection)) {}
 
@@ -59,7 +60,7 @@ TableFunction KeboolaTableEntry::GetScanFunction(ClientContext & /*context*/,
     auto data = make_uniq<KeboolaScanBindData>();
     data->connection  = connection_;
     data->table_info  = table_info_;
-    data->table_entry = this;  // enables get_bind_info for DELETE/UPDATE binder
+    data->table_entry = this;  // enables get_table_entry for DELETE/UPDATE binder
 
     // Phase 6: if snapshot data is available, skip live Query Service call
     if (is_snapshot_) {

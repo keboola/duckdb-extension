@@ -1,14 +1,12 @@
 #include "util/sql_generator.hpp"
 
 #include "duckdb/common/types/value.hpp"
-#include "duckdb/planner/filter/constant_filter.hpp"
-#include "duckdb/planner/filter/null_filter.hpp"
-#include "duckdb/planner/filter/conjunction_filter.hpp"
-#include "duckdb/planner/filter/in_filter.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
-// TableFilterSet include is handled in the header (table_filter_set.hpp vs table_filter.hpp)
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 
 #include <sstream>
 #include <string>
@@ -97,114 +95,116 @@ std::string KeboolaSqlGenerator::ValueToSqlLiteral(const Value &val) {
 
 std::string KeboolaSqlGenerator::FilterToSql(const std::string &col_name,
                                                const TableFilter &filter) {
+    // DuckDB 2.0 pushes every runtime filter as an ExpressionFilter.
+    if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+        return "";
+    }
+    const auto &ef = filter.Cast<ExpressionFilter>();
+    if (!ef.expr || !ef.column_indexes.empty()) {
+        return ""; // multi-column filter — skip
+    }
+    return FilterExpressionToSql(col_name, *ef.expr);
+}
+
+std::string KeboolaSqlGenerator::FilterExpressionToSql(const std::string &col_name,
+                                                         const Expression &expr) {
     std::string col = EscapeIdentifier(col_name);
 
-    switch (filter.filter_type) {
-        case TableFilterType::CONSTANT_COMPARISON: {
-            const auto &cf = filter.Cast<ConstantFilter>();
-            std::string op;
-            switch (cf.comparison_type) {
-                case ExpressionType::COMPARE_EQUAL:            op = "=";  break;
-                case ExpressionType::COMPARE_NOTEQUAL:         op = "<>"; break;
-                case ExpressionType::COMPARE_LESSTHAN:         op = "<";  break;
-                case ExpressionType::COMPARE_LESSTHANOREQUALTO: op = "<="; break;
-                case ExpressionType::COMPARE_GREATERTHAN:      op = ">";  break;
-                case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op = ">="; break;
+    if (BoundComparisonExpression::IsComparison(expr)) {
+        ExpressionType comparison_type;
+        auto constant = ExpressionFilter::TryGetColumnConstantComparison(
+            expr.Cast<BoundFunctionExpression>(), comparison_type);
+        if (!constant) {
+            return "";
+        }
+        std::string op;
+        switch (comparison_type) {
+            case ExpressionType::COMPARE_EQUAL:            op = "=";  break;
+            case ExpressionType::COMPARE_NOTEQUAL:         op = "<>"; break;
+            case ExpressionType::COMPARE_LESSTHAN:         op = "<";  break;
+            case ExpressionType::COMPARE_LESSTHANOREQUALTO: op = "<="; break;
+            case ExpressionType::COMPARE_GREATERTHAN:      op = ">";  break;
+            case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op = ">="; break;
+            default:
+                return ""; // unsupported comparison — skip
+        }
+        return col + " " + op + " " + ValueToSqlLiteral(constant->GetValue());
+    }
+
+    switch (expr.GetExpressionClass()) {
+        case ExpressionClass::BOUND_OPERATOR: {
+            const auto &op_expr = expr.Cast<BoundOperatorExpression>();
+            const auto &children = op_expr.GetChildren();
+            if (children.empty() || !ExpressionFilter::IsSimpleFilterColumnRef(*children[0])) {
+                return "";
+            }
+            switch (expr.GetExpressionType()) {
+                case ExpressionType::OPERATOR_IS_NULL:
+                    return col + " IS NULL";
+                case ExpressionType::OPERATOR_IS_NOT_NULL:
+                    return col + " IS NOT NULL";
+                case ExpressionType::COMPARE_IN: {
+                    if (children.size() == 1) {
+                        return "FALSE"; // IN () is always false
+                    }
+                    std::ostringstream oss;
+                    oss << col << " IN (";
+                    for (size_t i = 1; i < children.size(); i++) {
+                        if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                            return "";
+                        }
+                        if (i > 1) oss << ", ";
+                        oss << ValueToSqlLiteral(children[i]->Cast<BoundConstantExpression>().GetValue());
+                    }
+                    oss << ")";
+                    return oss.str();
+                }
                 default:
-                    return ""; // unsupported comparison — skip
+                    return "";
             }
-            return col + " " + op + " " + ValueToSqlLiteral(cf.constant);
         }
 
-        case TableFilterType::IS_NULL:
-            return col + " IS NULL";
-
-        case TableFilterType::IS_NOT_NULL:
-            return col + " IS NOT NULL";
-
-        case TableFilterType::CONJUNCTION_AND: {
-            const auto &cf = filter.Cast<ConjunctionAndFilter>();
+        case ExpressionClass::BOUND_CONJUNCTION: {
+            const auto &conj = expr.Cast<BoundConjunctionExpression>();
+            const bool is_or = expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR;
             std::ostringstream oss;
             bool first = true;
-            for (const auto &child : cf.child_filters) {
-                std::string child_sql = FilterToSql(col_name, *child);
-                if (child_sql.empty()) continue;
-                if (!first) oss << " AND ";
+            for (const auto &child : conj.GetChildren()) {
+                std::string child_sql = FilterExpressionToSql(col_name, *child);
+                if (child_sql.empty()) {
+                    if (is_or) {
+                        return ""; // dropping an OR branch would lose rows
+                    }
+                    continue;
+                }
+                if (!first) oss << (is_or ? " OR " : " AND ");
                 oss << "(" << child_sql << ")";
                 first = false;
             }
-            std::string result = oss.str();
-            return result.empty() ? "" : result;
-        }
-
-        case TableFilterType::CONJUNCTION_OR: {
-            const auto &cf = filter.Cast<ConjunctionOrFilter>();
-            std::ostringstream oss;
-            bool first = true;
-            for (const auto &child : cf.child_filters) {
-                std::string child_sql = FilterToSql(col_name, *child);
-                if (child_sql.empty()) continue;
-                if (!first) oss << " OR ";
-                oss << "(" << child_sql << ")";
-                first = false;
-            }
-            std::string result = oss.str();
-            return result.empty() ? "" : result;
-        }
-
-        case TableFilterType::IN_FILTER: {
-            const auto &inf = filter.Cast<InFilter>();
-            if (inf.values.empty()) {
-                return "FALSE"; // IN () is always false
-            }
-            std::ostringstream oss;
-            oss << col << " IN (";
-            for (size_t i = 0; i < inf.values.size(); i++) {
-                if (i > 0) oss << ", ";
-                oss << ValueToSqlLiteral(inf.values[i]);
-            }
-            oss << ")";
             return oss.str();
         }
 
-        case TableFilterType::EXPRESSION_FILTER: {
-            // Handle LIKE/ILIKE expressions pushed down as ExpressionFilter.
-            // DuckDB wraps these as BoundFunctionExpression with function name
-            // "~~" (LIKE) or "~~*" (ILIKE).
-            const auto &ef = filter.Cast<ExpressionFilter>();
-            if (ef.expr && ef.expr->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-                const auto &func_expr = ef.expr->Cast<BoundFunctionExpression>();
-                // DuckDB main wrapped Function inside BoundSimpleFunction with
-                // protected `name` and a public GetName() getter; v1.5.2 still
-                // has Function::name as a public field.
-#if defined(__has_include) && __has_include("duckdb/common/vector/flat_vector.hpp")
-                const std::string &fname = func_expr.function.GetName();
-#else
-                const std::string &fname = func_expr.function.name;
-#endif
-
-                // Recognize simple LIKE (~~) and ILIKE (~~*) only.
-                // The like_escape/ilike_escape variants (3-arg with ESCAPE clause) are
-                // intentionally NOT pushed down because we cannot reliably forward the
-                // escape character — DuckDB will apply them locally instead.
-                bool is_like  = (fname == "~~");
-                bool is_ilike = (fname == "~~*");
-
-                if ((is_like || is_ilike) && func_expr.children.size() >= 2) {
-                    // Second child should be the pattern constant
-                    const auto &pattern_expr = func_expr.children[1];
-                    if (pattern_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                        const auto &const_expr = pattern_expr->Cast<BoundConstantExpression>();
-                        std::string keyword = is_ilike ? "ILIKE" : "LIKE";
-                        return col + " " + keyword + " " + EscapeStringLiteral(const_expr.value.ToString());
-                    }
-                }
+        case ExpressionClass::BOUND_FUNCTION: {
+            // LIKE (~~) and ILIKE (~~*) only. The 3-arg like_escape/ilike_escape
+            // variants are not pushed down: the escape character cannot be
+            // forwarded reliably.
+            const auto &func_expr = expr.Cast<BoundFunctionExpression>();
+            const std::string &fname = func_expr.Function().GetName().GetIdentifierName();
+            bool is_like  = (fname == "~~");
+            bool is_ilike = (fname == "~~*");
+            const auto &children = func_expr.GetChildren();
+            if ((is_like || is_ilike) && children.size() >= 2 &&
+                ExpressionFilter::IsSimpleFilterColumnRef(*children[0]) &&
+                children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const auto &const_expr = children[1]->Cast<BoundConstantExpression>();
+                std::string keyword = is_ilike ? "ILIKE" : "LIKE";
+                return col + " " + keyword + " " + EscapeStringLiteral(const_expr.GetValue().ToString());
             }
-            return ""; // unsupported expression — skip, DuckDB will apply locally
+            return "";
         }
 
         default:
-            return ""; // unknown filter — skip, DuckDB will apply locally
+            return ""; // unknown expression — skip
     }
 }
 
@@ -246,7 +246,7 @@ std::string KeboolaSqlGenerator::BuildSelectSql(
         const std::vector<std::string> &columns,
         const TableFilterSet *filters,
         int64_t limit,
-        const std::vector<std::string> &all_column_names) {
+        const std::vector<std::string> &filter_column_names) {
 
     std::ostringstream sql;
 
@@ -264,21 +264,14 @@ std::string KeboolaSqlGenerator::BuildSelectSql(
     sql << " FROM " << SnowflakeQualifiedRef(table);
 
     // WHERE clause from pushed-down filters.
-    // Filter column indices are table-level positions (not projected positions).
-    // Use all_column_names (full table column list) for name lookup when available;
-    // fall back to columns (projected list) only when all columns are projected.
-    // DuckDB main (KEBOOLA_DUCKDB_NEW_FILTER_API=1): filters map is private;
-    //   iterate via begin()/end() — entry.GetIndex() returns ProjectionIndex, entry.Filter() returns TableFilter&
-    // DuckDB v1.5.0 (KEBOOLA_DUCKDB_NEW_FILTER_API=0): filters map is public as map<idx_t, unique_ptr<TableFilter>>
     const std::vector<std::string> &filter_cols =
-        all_column_names.empty() ? columns : all_column_names;
-#if KEBOOLA_DUCKDB_NEW_FILTER_API
+        filter_column_names.empty() ? columns : filter_column_names;
     if (filters && filters->HasFilters()) {
         std::vector<std::string> conditions;
         for (const auto &entry : *filters) {
             idx_t col_idx = entry.GetIndex().GetIndexUnsafe();
             const TableFilter &tf = entry.Filter();
-            if (filter_cols.empty() || col_idx >= filter_cols.size()) continue;
+            if (col_idx >= filter_cols.size() || filter_cols[col_idx].empty()) continue;
             std::string cond = FilterToSql(filter_cols[col_idx], tf);
             if (!cond.empty()) conditions.push_back(cond);
         }
@@ -290,25 +283,6 @@ std::string KeboolaSqlGenerator::BuildSelectSql(
             }
         }
     }
-#else
-    if (filters && !filters->filters.empty()) {
-        std::vector<std::string> conditions;
-        for (const auto &kv : filters->filters) {
-            idx_t col_idx = kv.first;
-            const TableFilter &tf = *kv.second;
-            if (filter_cols.empty() || col_idx >= filter_cols.size()) continue;
-            std::string cond = FilterToSql(filter_cols[col_idx], tf);
-            if (!cond.empty()) conditions.push_back(cond);
-        }
-        if (!conditions.empty()) {
-            sql << " WHERE ";
-            for (size_t i = 0; i < conditions.size(); i++) {
-                if (i > 0) sql << " AND ";
-                sql << "(" << conditions[i] << ")";
-            }
-        }
-    }
-#endif
 
     // LIMIT clause
     if (limit > 0) {
