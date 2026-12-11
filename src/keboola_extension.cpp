@@ -29,9 +29,7 @@ static void KeboolaVersionScalarFun(DataChunk & /*args*/, ExpressionState & /*st
     auto *out = ConstantVector::GetData<string_t>(result_vector);
 
 #ifdef EXT_VERSION_KEBOOLA
-    // Build sets EXT_VERSION_KEBOOLA to the git short SHA on tagged builds and
-    // the commit short SHA otherwise.  Surface that so debug reports identify
-    // the actual binary, not a hardcoded literal.
+    // The build sets EXT_VERSION_KEBOOLA from the version in description.yml.
     out[0] = StringVector::AddString(result_vector, EXT_VERSION_KEBOOLA);
 #else
     out[0] = StringVector::AddString(result_vector, "unknown");
@@ -76,7 +74,7 @@ std::string KeboolaExtension::Version() const {
 #ifdef EXT_VERSION_KEBOOLA
     return EXT_VERSION_KEBOOLA;
 #else
-    return "0.1.0";
+    return "unknown";
 #endif
 }
 
